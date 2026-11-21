@@ -57,6 +57,7 @@ function isDuplicateUpdate(ctx) {
 // --- ২৪/৭ পোলিং স্টেট ও Watchdog ট্র্যাকার ---
 let isBotPollingRunning = false;
 let isLaunchingBot = false;
+let isStoppingIntentional = false;
 let reconnectTimer = null;
 let lastHealthCheckOk = Date.now();
 let pollingGeneration = 0;
@@ -2116,27 +2117,35 @@ bot.on('text', async (ctx) => {
     }
 });
 
-// --- ২৪/৭ Long Polling Auto-Reconnect ও Watchdog ফাংশন (প্রয়োজনে দ্রুত ও কনফ্লিক্ট-মুক্ত) ---
+// --- ২৪/৭ Long Polling Auto-Reconnect ও Watchdog ফাংশন (লুপ-মুক্ত ও স্থিতিশীল) ---
 function stopBotSafely() {
+    isStoppingIntentional = true;
+    isBotPollingRunning = false;
+    isLaunchingBot = false;
     if (bot && typeof bot.stop === 'function') {
         try {
             bot.stop('RECONNECT');
         } catch (e) {}
     }
-    isBotPollingRunning = false;
-    isLaunchingBot = false;
+    setTimeout(() => {
+        isStoppingIntentional = false;
+    }, 500);
 }
 
-function scheduleBotReconnect(delayMs = 1500, forceFreshStop = true) {
+function scheduleBotReconnect(delayMs = 3000, forceFreshStop = true) {
     if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
     }
-    const safeDelay = Math.max(1000, Math.min(delayMs, 5000));
+    if (isLaunchingBot) return;
+
+    const safeDelay = Math.max(2000, Math.min(delayMs, 10000));
     reconnectTimer = setTimeout(async () => {
         reconnectTimer = null;
+        if (isBotPollingRunning || isLaunchingBot) return;
         if (forceFreshStop) {
             stopBotSafely();
+            await new Promise((r) => setTimeout(r, 400));
         }
         await startBotPolling(false);
     }, safeDelay);
@@ -2145,6 +2154,7 @@ function scheduleBotReconnect(delayMs = 1500, forceFreshStop = true) {
 async function startBotPolling(isInitialStart = false) {
     if (isLaunchingBot || isBotPollingRunning) return;
     isLaunchingBot = true;
+    isStoppingIntentional = false;
     const currentGen = ++pollingGeneration;
 
     try {
@@ -2154,51 +2164,59 @@ async function startBotPolling(isInitialStart = false) {
             return;
         }
 
+        let settled = false;
+
         const launchPromise = bot.launch({
             dropPendingUpdates: false,
             polling: {
-                timeout: 25,
+                timeout: 30,
                 limit: 100
             }
         });
+
+        setTimeout(() => {
+            if (!settled && currentGen === pollingGeneration) {
+                settled = true;
+                isBotPollingRunning = true;
+                isLaunchingBot = false;
+                lastHealthCheckOk = Date.now();
+                console.log(
+                    isInitialStart
+                        ? '🚀 Bot successfully started using Long Polling (24/7 Permanent Stable Mode)!'
+                        : '🔄 Bot Long Polling connected and stable!'
+                );
+            }
+        }, 2500);
 
         launchPromise
             .then(() => {
                 if (currentGen !== pollingGeneration) return;
                 isBotPollingRunning = false;
                 isLaunchingBot = false;
-                console.warn('⚠️ Long polling stopped. Reconnecting quickly...');
-                scheduleBotReconnect(1500, true);
+                if (!isStoppingIntentional) {
+                    console.warn('⚠️ Long polling stopped unexpectedly. Reconnecting...');
+                    scheduleBotReconnect(3000, false);
+                }
             })
             .catch((err) => {
                 if (currentGen !== pollingGeneration) return;
                 isBotPollingRunning = false;
                 isLaunchingBot = false;
+                if (isStoppingIntentional) return;
+
                 const errMsg = err && err.message ? err.message : String(err);
                 const isConflict = err && (err.code === 409 || (err.response && err.response.error_code === 409) || errMsg.includes('409'));
                 if (!isConflict) {
                     console.error('❌ Long polling error:', errMsg);
                 }
-                scheduleBotReconnect(2000, true);
+                scheduleBotReconnect(4000, false);
             });
-
-        await new Promise((resolve) => setTimeout(resolve, 1200));
-        if (currentGen !== pollingGeneration) return;
-
-        isBotPollingRunning = true;
-        isLaunchingBot = false;
-        lastHealthCheckOk = Date.now();
-        console.log(
-            isInitialStart
-                ? '🚀 Bot successfully started using Long Polling (24/7 Permanent Stable Mode)!'
-                : '🔄 Bot Long Polling reconnected and active (24/7 Stable Mode)!'
-        );
     } catch (err) {
         if (currentGen !== pollingGeneration) return;
         isBotPollingRunning = false;
         isLaunchingBot = false;
         console.error('Bot Launch Error:', err && err.message ? err.message : err);
-        scheduleBotReconnect(2000, true);
+        scheduleBotReconnect(4000, false);
     }
 }
 
@@ -2232,7 +2250,7 @@ server.listen(PORT, async () => {
 
     await startBotPolling(true);
 
-    // সেলফ-পিং লজিক ও পোলিং হেলথ Watchdog (পোলিং সচল থাকলে অকারণে রিকানেক্ট করবে না)
+    // সেলফ-পিং লজিক ও পোলিং হেলথ Watchdog
     setInterval(() => {
         https.get(`${RENDER_URL}/ping`, (res) => {
             res.on('data', () => {});
@@ -2241,16 +2259,13 @@ server.listen(PORT, async () => {
         bot.telegram.getMe()
             .then(() => {
                 lastHealthCheckOk = Date.now();
-                if (!isBotPollingRunning && !isLaunchingBot) {
-                    scheduleBotReconnect(1500, true);
+                if (!isBotPollingRunning && !isLaunchingBot && !reconnectTimer) {
+                    scheduleBotReconnect(2500, false);
                 }
             })
             .catch(() => {
-                if (isBotPollingRunning) {
-                    isBotPollingRunning = false;
-                }
-                if (!isLaunchingBot) {
-                    scheduleBotReconnect(2000, true);
+                if (!isBotPollingRunning && !isLaunchingBot && !reconnectTimer) {
+                    scheduleBotReconnect(3500, false);
                 }
             });
     }, 45 * 1000);
