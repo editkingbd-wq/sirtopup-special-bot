@@ -21,15 +21,77 @@ const PORT = process.env.PORT || 3000;
 const bot = new Telegraf(BOT_TOKEN);
 const DB_FILE = 'database.json';
 
-// --- ফায়ারবেস ডেটাবেস ইউআরএল কনফিগারেশন ---
+// --- ফায়ারবেস ডেটাবেস ইউআরএল কনফিগারেশন ---
 const FIREBASE_DB_URL = process.env.FIREBASE_DB_URL || 'https://sirtopupspecialbot-default-rtdb.firebaseio.com/';
 
 let cachedDb = { users: {}, prices: { 1: {}, 2: {}, 3: {} }, numbers: {}, orders: {}, allowedUsers: [], meta: { updatedAt: 0 } };
 let lastLocalWriteTime = 0;
 let isFirebaseSyncInProgress = false;
 
+// --- ফায়ারবেস সেফটি ফ্ল্যাগ (স্টার্টআপে ডিফল্ট ডেটা দিয়ে আসল ডেটা ওভাররাইট রোধ করতে) ---
+let canPushToFirebase = false;      // রিমোট ডেটা নিশ্চিতভাবে লোড হওয়ার পরেই true হবে
+let firstSyncDone = false;
+let localLoadedFromFile = false;
+
 // এডমিন পেন্ডিং স্টেট ট্র্যাক করার জন্য (ইন্টারেক্টিভ ফুল লিস্ট আপডেটের জন্য)
 let adminPriceUpdateSessions = {};
+
+// --- Markdown এরর হলে যাতে বট চুপ না থাকে: সেফ ফলব্যাক হেল্পার ---
+function isMarkdownParseError(err) {
+    const msg = (err && (err.description || err.message)) || '';
+    return /can't parse entities|can't find end of|unsupported start tag/i.test(msg);
+}
+
+function stripMarkdown(text) {
+    return String(text === undefined || text === null ? '' : text).replace(/[*_`]/g, '');
+}
+
+// bot.telegram-এর সরাসরি কলগুলোর জন্য ফলব্যাক র‍্যাপার
+(function patchTelegramFallbacks() {
+    const tg = bot.telegram;
+
+    const origSendMessage = tg.sendMessage.bind(tg);
+    tg.sendMessage = async (chatId, text, extra) => {
+        try {
+            return await origSendMessage(chatId, text, extra);
+        } catch (e) {
+            if (isMarkdownParseError(e) && extra && extra.parse_mode) {
+                const { parse_mode, ...rest } = extra;
+                console.warn('⚠️ Markdown parse error, resending as plain text (sendMessage)');
+                return await origSendMessage(chatId, stripMarkdown(text), rest);
+            }
+            throw e;
+        }
+    };
+
+    const origSendPhoto = tg.sendPhoto.bind(tg);
+    tg.sendPhoto = async (chatId, photo, extra) => {
+        try {
+            return await origSendPhoto(chatId, photo, extra);
+        } catch (e) {
+            if (isMarkdownParseError(e) && extra && extra.parse_mode) {
+                const { parse_mode, caption, ...rest } = extra;
+                console.warn('⚠️ Markdown parse error, resending as plain text (sendPhoto)');
+                return await origSendPhoto(chatId, photo, { ...rest, caption: stripMarkdown(caption) });
+            }
+            throw e;
+        }
+    };
+
+    const origEditMessageText = tg.editMessageText.bind(tg);
+    tg.editMessageText = async (chatId, messageId, inlineMessageId, text, extra) => {
+        try {
+            return await origEditMessageText(chatId, messageId, inlineMessageId, text, extra);
+        } catch (e) {
+            if (isMarkdownParseError(e) && extra && extra.parse_mode) {
+                const { parse_mode, ...rest } = extra;
+                console.warn('⚠️ Markdown parse error, resending as plain text (editMessageText)');
+                return await origEditMessageText(chatId, messageId, inlineMessageId, stripMarkdown(text), rest);
+            }
+            throw e;
+        }
+    };
+})();
 
 // --- ডুপ্লিকেট আপডেট প্রতিরোধের জন্য recentUpdateIds গার্ড ---
 const recentUpdateIds = new Map();
@@ -62,7 +124,7 @@ let reconnectTimer = null;
 let lastHealthCheckOk = Date.now();
 let pollingGeneration = 0;
 
-// --- শুধুমাত্র আপনার ওয়েবসাইটের এপিআই দিয়ে UID চেক ফাংশন ---
+// --- শুধুমাত্র আপনার ওয়েবসাইটের এপিআই দিয়ে UID চেক ফাংশন ---
 function checkFreeFireUID(uid) {
     return new Promise((resolve) => {
         const url = `https://akmtopup.com/api/checkuid?uid=${uid}`;
@@ -93,7 +155,7 @@ function checkFreeFireUID(uid) {
     });
 }
 
-// --- প্যাকেজ সিরিয়াল ও সঠিক ইমোজি লিস্ট ---
+// --- প্যাকেজ সিরিয়াল ও সঠিক ইমোজি লিস্ট ---
 const BD_PACKAGE_ORDER = [
     { name: "Weekly Membership", display: "• Wᴇᴇᴋʟʏ Mᴇᴍʙᴇʀsʜɪ𝗽 💳" },
     { name: "Monthly Membership", display: "• Mᴏɴᴛʜʟʏ Mᴇᴍʙᴇʀsʜɪ𝗽 💳" },
@@ -177,6 +239,12 @@ function ensurePricesStructure(pricesObj) {
 
     for (let listNum of ['1', '2', '3']) {
         for (let key in DEFAULT_PRICES) {
+            // 🛠️ পুরনো ডেটা মাইগ্রেশন: আগে Firebase-এ [ ] . চিহ্ন _ হয়ে সেভ হতো (যেমন "Level Up Pass _Lv_6_ Indo")
+            const legacyKey = key.replace(/[.#$\[\]]/g, '_');
+            if (legacyKey !== key && formatted[listNum][legacyKey] !== undefined) {
+                formatted[listNum][key] = formatted[listNum][legacyKey];
+                delete formatted[listNum][legacyKey];
+            }
             if (!formatted[listNum][key]) {
                 formatted[listNum][key] = DEFAULT_PRICES[key];
             }
@@ -185,7 +253,15 @@ function ensurePricesStructure(pricesObj) {
     return formatted;
 }
 
-// ফায়ারবেসের নিষিদ্ধ ক্যারেক্টার ক্লিন করার ফাংশন
+// --- ফায়ারবেসের নিষিদ্ধ ক্যারেক্টার (. # $ [ ] /) রিভার্সিবল পদ্ধতিতে এনকোড/ডিকোড ---
+function encodeKey(key) {
+    return String(key).replace(/[%.#$\[\]\/]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
+}
+
+function decodeKey(key) {
+    return String(key).replace(/%(25|2E|23|24|5B|5D|2F)/g, (m, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
 function sanitizeKeys(obj) {
     if (obj === null || typeof obj !== 'object') return obj;
     if (Array.isArray(obj)) {
@@ -193,15 +269,30 @@ function sanitizeKeys(obj) {
     }
     const sanitized = {};
     for (let key of Object.keys(obj)) {
-        let cleanKey = key.replace(/[.#$\[\]]/g, '_');
-        sanitized[cleanKey] = sanitizeKeys(obj[key]);
+        sanitized[encodeKey(key)] = sanitizeKeys(obj[key]);
     }
     return sanitized;
 }
 
-// --- ফায়ারবেস PUT রিট্রাই হেল্পার (প্রাইস হারিয়ে যাওয়া রোধ করতে) ---
+function decodeKeys(obj) {
+    if (obj === null || typeof obj !== 'object') return obj;
+    if (Array.isArray(obj)) {
+        return obj.map(item => decodeKeys(item));
+    }
+    const decoded = {};
+    for (let key of Object.keys(obj)) {
+        decoded[decodeKey(key)] = decodeKeys(obj[key]);
+    }
+    return decoded;
+}
+
+// --- ফায়ারবেস PUT রিট্রাই হেল্পার (প্রাইস হারিয়ে যাওয়া রোধ করতে) ---
 function pushDatabaseToFirebase(dataToSave, attempt = 1, maxAttempts = 4) {
     if (!FIREBASE_DB_URL) return;
+    if (!canPushToFirebase) {
+        console.warn('⏸️ Firebase push skipped: remote data not confirmed yet (data safety).');
+        return;
+    }
     try {
         const sanitizedData = sanitizeKeys(dataToSave);
         const dataString = JSON.stringify(sanitizedData);
@@ -283,102 +374,157 @@ function saveDatabase(data) {
     });
 }
 
-// --- ফায়ারবেস সিঙ্ক ফাংশন (লোকাল লেটেস্ট প্রাইস যেন রিভার্ট না হয়) ---
+function hasLocalData() {
+    return !!(cachedDb && (Object.keys(cachedDb.users || {}).length > 0 || (cachedDb.meta && cachedDb.meta.updatedAt > 0)));
+}
+
+// --- ফায়ারবেস সিঙ্ক ফাংশন (Promise রিটার্ন করে; লোকাল লেটেস্ট প্রাইস যেন রিভার্ট না হয়) ---
 function syncDataFromFirebase() {
-    if (!FIREBASE_DB_URL || isFirebaseSyncInProgress) return;
-    isFirebaseSyncInProgress = true;
+    return new Promise((resolve) => {
+        if (!FIREBASE_DB_URL) {
+            canPushToFirebase = false;
+            return resolve(false);
+        }
+        if (isFirebaseSyncInProgress) return resolve(false);
+        isFirebaseSyncInProgress = true;
 
-    const cleanBase = FIREBASE_DB_URL.endsWith('/') ? FIREBASE_DB_URL.slice(0, -1) : FIREBASE_DB_URL;
-    const url = `${cleanBase}/database.json`;
+        let finished = false;
+        const finishSync = (ok) => {
+            if (finished) return;
+            finished = true;
+            isFirebaseSyncInProgress = false;
+            resolve(!!ok);
+        };
 
-    const finishSync = () => {
-        isFirebaseSyncInProgress = false;
-    };
+        const cleanBase = FIREBASE_DB_URL.endsWith('/') ? FIREBASE_DB_URL.slice(0, -1) : FIREBASE_DB_URL;
+        const url = `${cleanBase}/database.json`;
 
-    const req = https.get(url, { timeout: 10000 }, (res) => {
-        let data = '';
-        res.on('data', (chunk) => { data += chunk; });
-        res.on('end', () => {
-            try {
-                if (Date.now() - lastLocalWriteTime < 15000) {
-                    pushDatabaseToFirebase(cachedDb, 1, 3);
-                    return finishSync();
-                }
+        const req = https.get(url, { timeout: 10000 }, (res) => {
+            let data = '';
+            res.on('data', (chunk) => { data += chunk; });
+            res.on('end', () => {
+                try {
+                    if (res.statusCode < 200 || res.statusCode >= 300) {
+                        console.error(`Firebase Sync HTTP ${res.statusCode}`);
+                        return finishSync(false);
+                    }
 
-                if (data && data !== 'null') {
-                    const parsed = JSON.parse(data);
-                    if (parsed) {
-                        const remoteUpdatedAt = (parsed.meta && parsed.meta.updatedAt) ? parsed.meta.updatedAt : 0;
-                        const localUpdatedAt = (cachedDb.meta && cachedDb.meta.updatedAt) ? cachedDb.meta.updatedAt : lastLocalWriteTime;
+                    const trimmedData = (data || '').trim();
 
+                    // রিমোট একদম খালি
+                    if (trimmedData === '' || trimmedData === 'null') {
+                        canPushToFirebase = true;
+                        firstSyncDone = true;
+                        if (hasLocalData()) {
+                            pushDatabaseToFirebase(cachedDb, 1, 3);
+                        }
+                        return finishSync(true);
+                    }
+
+                    const parsed = decodeKeys(JSON.parse(trimmedData));
+                    if (!parsed || typeof parsed !== 'object') {
+                        return finishSync(false);
+                    }
+
+                    canPushToFirebase = true;
+
+                    const remoteUpdatedAt = (parsed.meta && parsed.meta.updatedAt) ? parsed.meta.updatedAt : 0;
+                    const localUpdatedAt = (cachedDb.meta && cachedDb.meta.updatedAt) ? cachedDb.meta.updatedAt : 0;
+
+                    // বট নতুন চালু হলে (লোকাল ফাইল নেই) রিমোটের ডেটাই সবসময় আসল
+                    const mustAdoptRemote = !firstSyncDone && !localLoadedFromFile;
+                    const recentLocalWrite = firstSyncDone && (Date.now() - lastLocalWriteTime < 15000);
+                    firstSyncDone = true;
+
+                    if (!mustAdoptRemote) {
+                        if (recentLocalWrite) {
+                            pushDatabaseToFirebase(cachedDb, 1, 3);
+                            return finishSync(true);
+                        }
                         if (localUpdatedAt >= remoteUpdatedAt) {
                             if (localUpdatedAt > remoteUpdatedAt + 1000) {
                                 pushDatabaseToFirebase(cachedDb, 1, 3);
                             }
-                            return finishSync();
+                            return finishSync(true);
                         }
-
-                        cachedDb.users = parsed.users || cachedDb.users || {};
-                        cachedDb.prices = ensurePricesStructure(parsed.prices || cachedDb.prices);
-                        cachedDb.numbers = parsed.numbers || cachedDb.numbers || {};
-                        cachedDb.orders = parsed.orders || cachedDb.orders || {};
-                        cachedDb.allowedUsers = parsed.allowedUsers || cachedDb.allowedUsers || [];
-                        cachedDb.meta = { updatedAt: Math.max(remoteUpdatedAt, localUpdatedAt) };
-
-                        fs.writeFileSync(DB_FILE, JSON.stringify(cachedDb, null, 2));
-                        console.log('🔄 Data successfully synced from Firebase to Local!');
                     }
-                } else if (cachedDb && (Object.keys(cachedDb.users || {}).length > 0 || (cachedDb.meta && cachedDb.meta.updatedAt > 0))) {
-                    pushDatabaseToFirebase(cachedDb, 1, 3);
+
+                    cachedDb.users = parsed.users || cachedDb.users || {};
+                    cachedDb.prices = ensurePricesStructure(parsed.prices || cachedDb.prices);
+                    cachedDb.numbers = parsed.numbers || cachedDb.numbers || {};
+                    cachedDb.orders = parsed.orders || cachedDb.orders || {};
+                    cachedDb.allowedUsers = parsed.allowedUsers || cachedDb.allowedUsers || [];
+                    cachedDb.meta = { updatedAt: remoteUpdatedAt };
+
+                    try {
+                        fs.writeFileSync(DB_FILE, JSON.stringify(cachedDb, null, 2));
+                    } catch (e) {
+                        console.error('DB Local Save Error (sync):', e);
+                    }
+                    console.log('🔄 Data successfully synced from Firebase to Local!');
+                    return finishSync(true);
+                } catch (e) {
+                    console.error('Firebase Sync Parse Error:', e);
+                    return finishSync(false);
                 }
-            } catch (e) {
-                console.error('Firebase Sync Parse Error:', e);
-            }
-            finishSync();
+            });
         });
-    });
 
-    req.on('error', (err) => {
-        console.error('Firebase Sync Network Error (Ignored):', err.message);
-        finishSync();
-    });
+        req.on('error', (err) => {
+            console.error('Firebase Sync Network Error (Ignored):', err.message);
+            finishSync(false);
+        });
 
-    req.on('timeout', () => {
-        req.destroy();
-        console.error('Firebase Sync Timeout');
-        finishSync();
+        req.on('timeout', () => {
+            req.destroy();
+            console.error('Firebase Sync Timeout');
+            finishSync(false);
+        });
     });
 }
 
-function loadDatabase() {
+// স্টার্টআপে Firebase থেকে ডেটা লোডের জন্য কয়েকবার চেষ্টা
+async function initialFirebaseLoad() {
+    for (let i = 1; i <= 4; i++) {
+        const ok = await syncDataFromFirebase();
+        if (ok) return true;
+        await new Promise((r) => setTimeout(r, 2500));
+    }
+    console.error('⚠️ Initial Firebase load failed. Bot will run, but Firebase saving stays paused until sync succeeds.');
+    return false;
+}
+
+// লোকাল ফাইল থেকে শুধু স্টার্টআপে একবার ডেটা লোড (প্রতিবার ফাইল রিলোড করলে রেস কন্ডিশনে ডেটা হারাত)
+function initLocalDatabase() {
     try {
         if (fs.existsSync(DB_FILE)) {
             const data = fs.readFileSync(DB_FILE, 'utf8');
             if (data.trim() !== '') {
                 const parsed = JSON.parse(data);
                 const fileUpdatedAt = (parsed.meta && parsed.meta.updatedAt) ? parsed.meta.updatedAt : 0;
-                const memUpdatedAt = (cachedDb.meta && cachedDb.meta.updatedAt) ? cachedDb.meta.updatedAt : 0;
-
-                if (memUpdatedAt <= fileUpdatedAt) {
-                    cachedDb.users = parsed.users || {};
-                    cachedDb.prices = ensurePricesStructure(parsed.prices);
-                    cachedDb.numbers = parsed.numbers || {};
-                    cachedDb.orders = parsed.orders || {};
-                    cachedDb.allowedUsers = parsed.allowedUsers || [];
-                    cachedDb.meta = { updatedAt: fileUpdatedAt };
-                }
+                cachedDb.users = parsed.users || {};
+                cachedDb.prices = ensurePricesStructure(parsed.prices);
+                cachedDb.numbers = parsed.numbers || {};
+                cachedDb.orders = parsed.orders || {};
+                cachedDb.allowedUsers = parsed.allowedUsers || [];
+                cachedDb.meta = { updatedAt: fileUpdatedAt };
+                localLoadedFromFile = true;
             }
         }
-    } catch (e) {}
-
+    } catch (e) {
+        console.error('DB Local Load Error:', e);
+    }
     cachedDb.prices = ensurePricesStructure(cachedDb.prices);
+}
+
+// সবসময় মেমোরির লাইভ ডেটা রিটার্ন করে — তাই প্রাইস আপডেট করার সাথে সাথেই সব কাস্টমার নতুন দাম দেখে
+function loadDatabase() {
     return cachedDb;
 }
 
-syncDataFromFirebase();
-setInterval(syncDataFromFirebase, 5 * 60 * 1000);
+initLocalDatabase();
 
-// রিয়েল-টাইম বাংলাদেশি ফরম্যাটেড ডেট ও টাইম জেনারেট করার হেল্পার ফাংশন
+// রিয়েল-টাইম বাংলাদেশি ফরম্যাটেড ডেট ও টাইম জেনারেট করার হেল্পার ফাংশন
 function getFormattedDateTime(timestamp = Date.now()) {
     const d = new Date(timestamp);
     return d.toLocaleString('en-GB', {
@@ -392,7 +538,7 @@ function getFormattedDateTime(timestamp = Date.now()) {
     });
 }
 
-// ইউজারের জন্য নির্দিষ্ট প্রাইস লিস্ট নেওয়ার হেল্পার ফাংশন (ডিফল্ট List 3)
+// ইউজারের জন্য নির্দিষ্ট প্রাইস লিস্ট নেওয়ার হেল্পার ফাংশন (ডিফল্ট List 3)
 function getUserPriceList(userId) {
     const db = loadDatabase();
     if (db.users && db.users[userId] && db.users[userId].priceList) {
@@ -414,12 +560,12 @@ function evaluateCalculatorExpression(rawText) {
     const bnDigits = { '০': '0', '১': '1', '২': '2', '৩': '3', '৪': '4', '৫': '5', '৬': '6', '৭': '7', '৮': '8', '৯': '9' };
     let normalized = trimmed.replace(/[০-৯]/g, d => bnDigits[d]);
 
-    const hasOperator = /[\+\-\*×÷\/]|\b(যোগ|বিয়োগ|বিয়োগ|গুণ|ভাগ)\b/i.test(normalized);
+    const hasOperator = /[\+\-\*×÷\/]|\b(যোগ|বিয়োগ|বিয়োগ|গুণ|ভাগ)\b/i.test(normalized);
     if (!hasOperator) return null;
 
     let displayExpr = normalized
         .replace(/\s*(?:যোগ)\s*/gi, ' + ')
-        .replace(/\s*(?:বিয়োগ|বিয়োগ)\s*/gi, ' - ')
+        .replace(/\s*(?:বিয়োগ|বিয়োগ)\s*/gi, ' - ')
         .replace(/\s*(?:গুণ)\s*/gi, ' × ')
         .replace(/\s*(?:ভাগ)\s*/gi, ' ÷ ')
         .replace(/\s*[\*xX×]\s*/g, ' × ')
@@ -465,16 +611,24 @@ function extractPureUID(rawText) {
     return null;
 }
 
+// --- ফ্যান্সি ইউনিকোড (Small Caps / Bold Math ইত্যাদি) সাধারণ ইংরেজি অক্ষরে রূপান্তর ---
+const SMALL_CAPS_MAP = {
+    'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e', 'ꜰ': 'f', 'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j',
+    'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o', 'ᴘ': 'p', 'ǫ': 'q', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't',
+    'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y', 'ᴢ': 'z'
+};
+
+function normalizeFancy(str) {
+    return String(str === undefined || str === null ? '' : str)
+        .normalize('NFKC')
+        .replace(/[ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡʏᴢ]/g, (ch) => SMALL_CAPS_MAP[ch] || ch);
+}
+
 // --- 🎯 BD vs INDO কঠোরভাবে আলাদা রেখে প্যাকেজ ম্যাচিং লজিক ---
 function identifyPackageKey(rawName) {
     if (!rawName || typeof rawName !== 'string') return null;
-    const lowerRaw = rawName.toLowerCase().trim();
-    const clean = lowerRaw
-        .replace(/[𝕨𝘄𝗐𝗐]/g, 'w').replace(/[𝚎𝗲𝘦𝘦]/g, 'e')
-        .replace(/[𝚔𝚔𝚔𝚔]/g, 'k').replace(/[𝚕𝚕𝚕𝚕]/g, 'l').replace(/[𝚢𝚢𝚢𝚢]/g, 'y')
-        .replace(/[𝚖𝗺𝗺𝗺]/g, 'm').replace(/[𝗼𝗼𝗼𝗼]/g, 'o').replace(/[𝗻𝗻𝗻𝗻]/g, 'n')
-        .replace(/[𝘁𝘁𝘁𝘁]/g, 't').replace(/[𝚑𝚑𝚑𝚑]/g, 'h').replace(/[𝗽𝗽𝗽𝗽]/g, 'p')
-        .replace(/[^a-z0-9]/g, '');
+    const lowerRaw = normalizeFancy(rawName).toLowerCase().trim();
+    const clean = lowerRaw.replace(/[^a-z0-9]/g, '');
 
     const isIndo = /\bindo\b/i.test(lowerRaw) || clean.endsWith('indo') || clean.includes('indo');
 
@@ -565,7 +719,7 @@ function parseSinglePriceLine(line) {
 
     if (
         trimmed.includes('TOPUP LIST') ||
-        trimmed.includes('অর্ডার করার নিয়ম') ||
+        trimmed.includes('অর্ডার করার নিয়ম') ||
         trimmed.startsWith('🛒') ||
         trimmed.startsWith('🔹') ||
         trimmed.startsWith('✨') ||
@@ -601,7 +755,7 @@ function parseSinglePriceLine(line) {
     const priceNumMatch = rawPrice.match(/(\d+(?:\.\d+)?)/);
     if (!priceNumMatch) return null;
 
-    const finalPrice = rawPrice.includes('৳') ? `${priceNumMatch[1]}৳` : `${priceNumMatch[1]}৳`;
+    const finalPrice = `${priceNumMatch[1]}৳`;
     const matchedKey = identifyPackageKey(rawPkg);
     if (!matchedKey) return null;
 
@@ -613,6 +767,41 @@ bot.use(async (ctx, next) => {
     try {
         if (isDuplicateUpdate(ctx)) {
             return;
+        }
+
+        // 🛡️ Markdown এরর হলে যাতে বট চুপ না থাকে — ctx.reply ও ctx.editMessageText-এ অটো ফলব্যাক
+        if (ctx && typeof ctx.reply === 'function' && !ctx.__safeWrapped) {
+            ctx.__safeWrapped = true;
+
+            const origReply = ctx.reply.bind(ctx);
+            ctx.reply = async (text, extra) => {
+                try {
+                    return await origReply(text, extra);
+                } catch (e) {
+                    if (isMarkdownParseError(e) && extra && extra.parse_mode) {
+                        const { parse_mode, ...rest } = extra;
+                        console.warn('⚠️ Markdown parse error, resending as plain text (reply)');
+                        return await origReply(stripMarkdown(text), rest);
+                    }
+                    throw e;
+                }
+            };
+
+            if (typeof ctx.editMessageText === 'function') {
+                const origEdit = ctx.editMessageText.bind(ctx);
+                ctx.editMessageText = async (text, extra) => {
+                    try {
+                        return await origEdit(text, extra);
+                    } catch (e) {
+                        if (isMarkdownParseError(e) && extra && extra.parse_mode) {
+                            const { parse_mode, ...rest } = extra;
+                            console.warn('⚠️ Markdown parse error, resending as plain text (edit)');
+                            return await origEdit(stripMarkdown(text), rest);
+                        }
+                        throw e;
+                    }
+                };
+            }
         }
 
         lastHealthCheckOk = Date.now();
@@ -675,24 +864,47 @@ bot.use(async (ctx, next) => {
                     const fullText = ctx.message.text;
                     const lines = fullText.split('\n');
                     let updatedCount = 0;
+                    const updatedKeys = new Set();
+                    const newPrices = {};
 
                     db.prices = ensurePricesStructure(db.prices);
-                    db.prices[targetListNum] = { ...DEFAULT_PRICES };
+                    // ✅ বর্তমান দামগুলো ভিত্তি ধরা হচ্ছে (আগে DEFAULT-এ রিসেট হতো, তাই না-চেনা লাইনের দাম পুরনোতে ফিরে যেত)
+                    const currentList = { ...(db.prices[targetListNum] || DEFAULT_PRICES) };
 
                     for (const line of lines) {
                         const parsed = parseSinglePriceLine(line);
                         if (parsed) {
-                            db.prices[targetListNum][parsed.key] = parsed.price;
-                            updatedCount++;
+                            newPrices[parsed.key] = parsed.price;
+                            if (!updatedKeys.has(parsed.key)) {
+                                updatedKeys.add(parsed.key);
+                                updatedCount++;
+                            }
                         }
                     }
 
+                    if (updatedCount === 0) {
+                        return ctx.reply(
+                            `⚠️ কোনো প্যাকেজের দাম চেনা যায়নি, তাই **List ${targetListNum}** আগের মতোই আছে।\n\n` +
+                            `আবার \`/setprice ${targetListNum}\` দিয়ে পুরো রেট লিস্টটি পেস্ট করে পাঠান।`,
+                            { parse_mode: 'Markdown' }
+                        );
+                    }
+
+                    db.prices[targetListNum] = { ...currentList, ...newPrices };
                     saveDatabase(db);
-                    return ctx.reply(
-                        `✅ **List ${targetListNum} সফলভাবে আপডেট করা হয়েছে!**\n\n` +
-                        `📊 মোট \`${updatedCount}\` টি আইটেমের প্রাইস অটো-পার্স ও আপডেট করা হয়েছে।`,
-                        { parse_mode: 'Markdown' }
-                    );
+
+                    const missingKeys = Object.keys(DEFAULT_PRICES).filter(k => !updatedKeys.has(k));
+                    let replyText =
+                        `✅ **List ${targetListNum} সফলভাবে আপডেট করা হয়েছে!**\n\n` +
+                        `📊 মোট \`${updatedCount}\` টি আইটেমের প্রাইস অটো-পার্স ও আপডেট করা হয়েছে।`;
+
+                    if (missingKeys.length > 0) {
+                        const shown = missingKeys.slice(0, 15).map(k => `• \`${k}\``).join('\n');
+                        const more = missingKeys.length > 15 ? `\n… আরও ${missingKeys.length - 15} টি` : '';
+                        replyText += `\n\n⚠️ নিচের ${missingKeys.length} টি প্যাকেজের দাম টেক্সটে পাওয়া যায়নি, তাই আগের দামই আছে:\n${shown}${more}`;
+                    }
+
+                    return ctx.reply(replyText, { parse_mode: 'Markdown' });
                 }
             }
 
@@ -707,18 +919,18 @@ bot.use(async (ctx, next) => {
                 if (targetUserId) {
                     if (ctx.message.text && !ctx.message.text.startsWith('/')) {
                         await bot.telegram.sendMessage(targetUserId, `💬 **অ্যাডমিন রিপ্লাই:**\n\n${ctx.message.text}`, { parse_mode: 'Markdown' });
-                        return ctx.reply(`✅ মেসেজটি সফলভাবে কাস্টমারের কাছে পাঠানো হয়েছে! (\`${targetUserId}\`)`, { parse_mode: 'Markdown' });
+                        return ctx.reply(`✅ মেসেজটি সফলভাবে কাস্টমারের কাছে পাঠানো হয়েছে! (\`${targetUserId}\`)`, { parse_mode: 'Markdown' });
                     } else if (ctx.message.photo) {
                         const photoId = ctx.message.photo[ctx.message.photo.length - 1].file_id;
-                        const caption = ctx.message.caption ? `💬 **অ্যাডমিন রিপ্লাই:**\n\n${ctx.message.caption}` : '💬 **অ্যাডমিন একটি ছবি পাঠিয়েছেন।**';
+                        const caption = ctx.message.caption ? `💬 **অ্যাডমিন রিপ্লাই:**\n\n${ctx.message.caption}` : '💬 **অ্যাডমিন একটি ছবি পাঠিয়েছেন।**';
                         await bot.telegram.sendPhoto(targetUserId, photoId, { caption: caption, parse_mode: 'Markdown' });
-                        return ctx.reply(`✅ ছবিটি সফলভাবে কাস্টমারের কাছে পাঠানো হয়েছে! (\`${targetUserId}\`)`, { parse_mode: 'Markdown' });
+                        return ctx.reply(`✅ ছবিটি সফলভাবে কাস্টমারের কাছে পাঠানো হয়েছে! (\`${targetUserId}\`)`, { parse_mode: 'Markdown' });
                     }
                 }
             }
             if (userId !== ADMIN_ID) {
                 if (!db.allowedUsers || !db.allowedUsers.includes(userId)) {
-                    return ctx.reply('⛔ দুঃখিত! আপনার টেলিগ্রাম আইডিটি এই বট ব্যবহারের জন্য অনুমোদিত নয়। অনুগ্রহ করে অ্যাডমিনের কাছ থেকে এক্সেস নিয়ে নিন।');
+                    return ctx.reply('⛔ দুঃখিত! আপনার টেলিগ্রাম আইডিটি এই বট ব্যবহারের জন্য অনুমোদিত নয়। অনুগ্রহ করে অ্যাডমিনের কাছ থেকে এক্সেস নিয়ে নিন।');
                 }
             }
             if (userId !== ADMIN_ID && ctx.message && !ctx.message.text?.match(/^sverify/i)) {
@@ -726,7 +938,7 @@ bot.use(async (ctx, next) => {
                 const captionText = ctx.message.caption ? `\n📝 ক্যাপশন: "${ctx.message.caption}"` : '';
                 if (hasPhoto) {
                     const photoFileId = ctx.message.photo[ctx.message.photo.length - 1].file_id;
-                    const captionMsg = `📷 **কাস্টমার ছবি পাঠিয়েছে!**\n\n👤 নাম: ${firstName}\n🔹 ইউজারনেম: ${username}\n🆔 ইউজার আইডি: \`${userId}\`${captionText}`;
+                    const captionMsg = `📷 **কাস্টমার ছবি পাঠিয়েছে!**\n\n👤 নাম: ${firstName}\n🔹 ইউজারনেম: ${username}\n🆔 ইউজার আইডি: \`${userId}\`${captionText}`;
                     await bot.telegram.sendPhoto(ADMIN_ID, photoFileId, { caption: captionMsg, parse_mode: 'Markdown' }).catch(err => console.error('Failed to forward photo:', err));
                 } else if (ctx.message.text) {
                     const forwardText = `💬 **কাস্টমারের মেসেজ এসেছে!**\n\n👤 নাম: ${firstName}\n🔹 ইউজারনেম: ${username}\n🆔 ইউজার আইডি: \`${userId}\`\n\n✉️ মেসেজ: "${ctx.message.text}"`;
@@ -816,7 +1028,7 @@ async function handleSpaidCommand(ctx, argUserId) {
         }
 
         if (!db.users || !db.users[targetId]) {
-            return ctx.reply('❌ এই ইউজারের কোনো পারচেস হিস্ট্রি ডেটাবেজে পাওয়া যায়নি।', { parse_mode: 'Markdown' });
+            return ctx.reply('❌ এই ইউজারের কোনো পারচেস হিস্ট্রি ডেটাবেজে পাওয়া যায়নি।', { parse_mode: 'Markdown' });
         }
 
         const userData = db.users[targetId];
@@ -826,11 +1038,71 @@ async function handleSpaidCommand(ctx, argUserId) {
         return ctx.reply(historyMessage, { parse_mode: 'Markdown' }).catch(() => {});
     } catch (e) {
         console.error('Spaid Command Error:', e);
-        return ctx.reply('❌ হিস্ট্রি লোড করতে সমস্যা হয়েছে।');
+        return ctx.reply('❌ হিস্ট্রি লোড করতে সমস্যা হয়েছে।');
     }
 }
 
-// srate কমান্ড হেল্পার
+// --- প্রাইস লিস্ট মেসেজ জেনারেটর (srate ও অ্যাডমিনের getlist একই কোড ব্যবহার করে) ---
+function buildPriceListMessage(prices, listNum, footerBlock) {
+    const priceOf = (item) => prices[item.name] || DEFAULT_PRICES[item.name] || 'নিয়মিত আপডেট';
+    const row = (item) => `${item.display.padEnd(28, ' ')} ➪ ${priceOf(item)}\n`;
+
+    let message = "```💳 S𝗜𝗥 T𝗼𝗽𝘂𝗽 L𝗶𝘀𝘁 " + listNum + " P𝗿𝗶𝗰𝗲 L𝗶𝘀𝘁..♡\n";
+    message += "✨─────────────────────────────────────✨\n\n";
+    message += "🇧🇩 B𝗔𝗡𝗚𝗟𝗔𝗗𝗘𝗦𝗛 U𝗜𝗗 T𝗢𝗣𝗨𝗣 L𝗜𝗦𝗧 💎\n";
+    message += "✨─────────────────────────────────────✨\n\n";
+
+    for (let i = 0; i < 3; i++) message += row(BD_PACKAGE_ORDER[i]);
+
+    message += "\n";
+
+    for (let i = 3; i < 14; i++) message += row(BD_PACKAGE_ORDER[i]);
+
+    message += "\n✦ ──────────────────────✦\n";
+    message += "⚡ Lᴇᴠᴇl Uᴘ Pᴀss\n";
+    message += "✦ ──────────────────────✦\n";
+
+    for (let i = 15; i <= 20; i++) message += row(BD_PACKAGE_ORDER[i]);
+
+    message += "\n✦ ──────────────✦\n";
+    message += "(👍ᵔᴥᵔ)👍 FF Lɪᴋᴇ\n";
+    message += "✦ ──────────────✦\n";
+
+    for (let i = 21; i < BD_PACKAGE_ORDER.length; i++) message += row(BD_PACKAGE_ORDER[i]);
+
+    message += "\n✦ ──────────────────────✦\n";
+    message += "🤖 Gᴜɪʟᴅ Gʟᴏʀʏ Bᴏ𝘁\n";
+    message += "✦ ──────────────────────✦\n";
+    message += row(BD_PACKAGE_ORDER[14]) + "\n";
+
+    message += "✨─────────────────────────────────────✨\n";
+    message += "🇮🇩 I𝗡𝗗𝗢𝗡𝗘𝗦𝗜𝗔 T𝗢𝗣𝗨𝗣 L𝗜𝗦𝗧 💎\n";
+    message += "✨─────────────────────────────────────✨\n\n";
+
+    for (let i = 0; i < 2; i++) message += row(INDO_PACKAGE_ORDER[i]);
+
+    message += "\n";
+
+    for (let i = 2; i < 9; i++) message += row(INDO_PACKAGE_ORDER[i]);
+
+    message += "\n✦ ──────────────────────✦\n";
+    message += "⚡ Iɴᴅᴏ Lᴇᴠᴇl Uᴘ Pᴀss\n";
+    message += "✦ ──────────────────────✦\n";
+
+    for (let i = 10; i < INDO_PACKAGE_ORDER.length; i++) message += row(INDO_PACKAGE_ORDER[i]);
+
+    message += "\n✦ ──────────────✦\n";
+    message += "🎟️ Bᴏᴏʏᴀʜ Pᴀss\n";
+    message += "✦ ──────────────✦\n";
+    message += row(INDO_PACKAGE_ORDER[9]) + "\n";
+
+    message += footerBlock;
+    message += "M𝗮𝗻𝗮𝗴𝗲𝗱 𝗯𝘆 : S𝗜𝗥 T𝗼𝗽𝘂𝗽™```";
+
+    return message;
+}
+
+// srate কমান্ড হেল্পার — সবসময় লাইভ ডেটাবেজ থেকে ইউজারের নিজের লিস্টের লেটেস্ট দাম দেখায় (/start লাগে না)
 function handleSrateCommand(ctx) {
     try {
         const userId = ctx.from.id.toString();
@@ -839,94 +1111,14 @@ function handleSrateCommand(ctx) {
         const assignedListNum = (userObj.priceList || '3').toString();
         const prices = (db.prices && db.prices[assignedListNum]) ? db.prices[assignedListNum] : getUserPriceList(userId);
 
-        let message = "```💳 S𝗜𝗥 T𝗼𝗽𝘂𝗽 L𝗶𝘀𝘁 " + assignedListNum + " P𝗿𝗶𝗰𝗲 L𝗶𝘀𝘁..♡\n";
-        message += "✨─────────────────────────────────────✨\n\n";
-        message += "🇧🇩 B𝗔𝗡𝗚𝗟𝗔𝗗𝗘𝗦𝗛 U𝗜𝗗 T𝗢𝗣𝗨𝗣 L𝗜𝗦𝗧 💎\n";
-        message += "✨─────────────────────────────────────✨\n\n";
+        const footer =
+            "───────────────୨ৎ─────────\n" +
+            "🛒 অর্ডার করার নিয়ম:\n" +
+            "🔹 BD Order: stp [Player_ID] [Package]\n" +
+            "🔹 Indo Order: indostp [Player_ID] [Package]\n" +
+            "───────────────୨ৎ─────────\n";
 
-        for(let i = 0; i < 3; i++) {
-            let item = BD_PACKAGE_ORDER[i];
-            let price = prices[item.name] || DEFAULT_PRICES[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n";
-
-        for(let i = 3; i < 14; i++) {
-            let item = BD_PACKAGE_ORDER[i];
-            let price = prices[item.name] || DEFAULT_PRICES[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n✦ ──────────────────────✦\n";
-        message += "⚡ Lᴇᴠᴇl Uᴘ Pᴀss\n";
-        message += "✦ ──────────────────────✦\n";
-
-        for(let i = 15; i <= 20; i++) {
-            let item = BD_PACKAGE_ORDER[i];
-            let price = prices[item.name] || DEFAULT_PRICES[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n✦ ──────────────✦\n";
-        message += "(👍ᵔᴥᵔ)👍 FF Lɪᴋᴇ\n";
-        message += "✦ ──────────────✦\n";
-
-        for(let i = 21; i < BD_PACKAGE_ORDER.length; i++) {
-            let item = BD_PACKAGE_ORDER[i];
-            let price = prices[item.name] || DEFAULT_PRICES[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n✦ ──────────────────────✦\n";
-        message += "🤖 Gᴜɪʟᴅ Gʟᴏʀʏ Bᴏ𝘁\n";
-        message += "✦ ──────────────────────✦\n";
-        let guildItem = BD_PACKAGE_ORDER[14];
-        let guildPrice = prices[guildItem.name] || DEFAULT_PRICES[guildItem.name] || 'নিয়মিত আপডেট';
-        message += `${guildItem.display.padEnd(28, ' ')} ➪ ${guildPrice}\n\n`;
-
-        message += "✨─────────────────────────────────────✨\n";
-        message += "🇮🇩 I𝗡𝗗𝗢𝗡𝗘𝗦𝗜𝗔 T𝗢𝗣𝗨𝗣 L𝗜𝗦𝗧 💎\n";
-        message += "✨─────────────────────────────────────✨\n\n";
-
-        for(let i = 0; i < 2; i++) {
-            let item = INDO_PACKAGE_ORDER[i];
-            let price = prices[item.name] || DEFAULT_PRICES[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n";
-
-        for(let i = 2; i < 9; i++) {
-            let item = INDO_PACKAGE_ORDER[i];
-            let price = prices[item.name] || DEFAULT_PRICES[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n✦ ──────────────────────✦\n";
-        message += "⚡ Iɴᴅᴏ Lᴇᴠᴇl Uᴘ Pᴀss\n";
-        message += "✦ ──────────────────────✦\n";
-
-        for(let i = 10; i < INDO_PACKAGE_ORDER.length; i++) {
-            let item = INDO_PACKAGE_ORDER[i];
-            let price = prices[item.name] || DEFAULT_PRICES[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n✦ ──────────────✦\n";
-        message += "🎟️ Bᴏᴏʏᴀʜ Pᴀss\n";
-        message += "✦ ──────────────✦\n";
-        let booyahItem = INDO_PACKAGE_ORDER[9];
-        let booyahPrice = prices[booyahItem.name] || DEFAULT_PRICES[booyahItem.name] || 'নিয়মিত আপডেট';
-        message += `${booyahItem.display.padEnd(28, ' ')} ➪ ${booyahPrice}\n\n`;
-
-        message += "───────────────୨ৎ─────────\n";
-        message += "🛒 অর্ডার করার নিয়ম:\n";
-        message += "🔹 BD Order: stp [Player_ID] [Package]\n";
-        message += "🔹 Indo Order: indostp [Player_ID] [Package]\n";
-        message += "───────────────୨ৎ─────────\n";
-        message += "M𝗮𝗻𝗮𝗴𝗲𝗱 𝗯𝘆 : S𝗜𝗥 T𝗼𝗽𝘂𝗽™```";
-
+        const message = buildPriceListMessage(prices, assignedListNum, footer);
         return ctx.reply(message, { parse_mode: 'Markdown' }).catch(() => {});
     } catch (e) {
         console.error('Srate Error:', e);
@@ -953,7 +1145,7 @@ function handleSnumberCommand(ctx) {
         message += `📢 **গুরুত্বপূর্ণ নোটিশ** 📢\n`;
         message += `⚠️ সর্বনিম্ন পেমেন্ট নির্দেশিকা:\n`;
         message += `আপনি বিকাশ, নগদ কিংবা রকেট—যেকোনো মাধ্যমেই পেমেন্ট করুন না কেন, সর্বনিম্ন ৬,০০০ টাকার নিচে অ্যাড মানি করলে আপনার অ্যাকাউন্টে ব্যালেন্স যোগ করা হবে না।\n\n`;
-        message += `⚠️ বিশেষ দ্রষ্টব্য: অ্যাডমিনের সাথে সরাসরি কথা বলে ব্যালেন্স অ্যাড করাতে চাইলে অবশ্যই চার্জ বাবদ ৫০ টাকা কেটে নেওয়া হবে।\n\n`;
+        message += `⚠️ বিশেষ দ্রষ্টব্য: অ্যাডমিনের সাথে সরাসরি কথা বলে ব্যালেন্স অ্যাড করাতে চাইলে অবশ্যই চার্জ বাবদ ৫০ টাকা কেটে নেওয়া হবে।\n\n`;
         message += `Powered by : SIR TOPUP™`;
 
         return ctx.reply(message, { parse_mode: 'Markdown' }).catch(()=>{});
@@ -989,10 +1181,10 @@ async function handleSverifyCommand(ctx, rawTrx) {
         const username = ctx.from.username ? `@${ctx.from.username}` : 'N/A';
         const name = ctx.from.first_name || 'গ্রাহক';
         if (!trxId) {
-            return ctx.reply('❌ সঠিক নিয়মে TrxID সহ লিখুন।\nউদাহরণ: `sverify 8XJ92KLM`', { parse_mode: 'Markdown' });
+            return ctx.reply('❌ সঠিক নিয়মে TrxID সহ লিখুন।\nউদাহরণ: `sverify 8XJ92KLM`', { parse_mode: 'Markdown' });
         }
-        await ctx.reply(`🔍 **পেমেন্ট ভেরিফিকেশন ম্যানুয়ালি সাবমিট হয়েছে!**\n\n🆔 TrxID: \`${trxId}\`\n⏳ অ্যাডমিন খুব শীঘ্রই পেমেন্ট চেক করে আপনার ব্যালেন্স আপডেট করে দেবেন।`, { parse_mode: 'Markdown' });
-        const adminMsg = `🔍 **নতুন পেমেন্ট ভেরিফাই রিকোয়েস্ট (ম্যানুয়াল)!** 🔍\n\n` +
+        await ctx.reply(`🔍 **পেমেন্ট ভেরিফিকেশন ম্যানুয়ালি সাবমিট হয়েছে!**\n\n🆔 TrxID: \`${trxId}\`\n⏳ অ্যাডমিন খুব শীঘ্রই পেমেন্ট চেক করে আপনার ব্যালেন্স আপডেট করে দেবেন।`, { parse_mode: 'Markdown' });
+        const adminMsg = `🔍 **নতুন পেমেন্ট ভেরিফাই রিকোয়েস্ট (ম্যানুয়াল)!** 🔍\n\n` +
                          `👤 নাম: ${name}\n` +
                          `🔹 ইউজারনেম: ${username}\n` +
                          `🆔 ইউজার আইডি: \`${userId}\`\n` +
@@ -1005,12 +1197,7 @@ async function handleSverifyCommand(ctx, rawTrx) {
 
 // --- প্যাকেজ ম্যাচিং (BD) ---
 function matchBDPackage(input) {
-    const cleanInput = input.toLowerCase()
-        .replace(/[𝕨𝘄𝗐𝗐]/g, 'w').replace(/[𝚎𝗲𝘦𝘦]/g, 'e')
-        .replace(/[𝚔𝚔𝚔𝚔]/g, 'k').replace(/[𝚕𝚕𝚕𝚕]/g, 'l').replace(/[𝚢𝚢𝚢𝚢]/g, 'y')
-        .replace(/[𝚖𝗺𝗺𝗺]/g, 'm').replace(/[𝗼𝗼𝗼𝗼]/g, 'o').replace(/[𝗻𝗻𝗻𝗻]/g, 'n')
-        .replace(/[𝘁𝘁𝘁𝘁]/g, 't').replace(/[𝚑𝚑𝚑𝚑]/g, 'h').replace(/[𝗽𝗽𝗽𝗽]/g, 'p')
-        .replace(/[^a-z0-9]/g, '');
+    const cleanInput = normalizeFancy(input).toLowerCase().replace(/[^a-z0-9]/g, '');
 
     for (const item of BD_PACKAGE_ORDER) {
         const dbNameClean = item.name.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -1052,12 +1239,7 @@ function matchBDPackage(input) {
 
 // --- প্যাকেজ ম্যাচিং (Indo) ---
 function matchIndoPackage(input) {
-    const cleanInput = input.toLowerCase()
-        .replace(/[𝕨𝘄𝗐𝗐]/g, 'w').replace(/[𝚎𝗲𝘦𝘦]/g, 'e')
-        .replace(/[𝚔𝚔𝚔𝚔]/g, 'k').replace(/[𝚕𝚕𝚕𝚕]/g, 'l').replace(/[𝚢𝚢𝚢𝚢]/g, 'y')
-        .replace(/[𝚖𝗺𝗺𝗺]/g, 'm').replace(/[𝗼𝗼𝗼𝗼]/g, 'o').replace(/[𝗻𝗻𝗻𝗻]/g, 'n')
-        .replace(/[𝘁𝘁𝘁𝘁]/g, 't').replace(/[𝚑𝚑𝚑𝚑]/g, 'h').replace(/[𝗽𝗽𝗽𝗽]/g, 'p')
-        .replace(/[^a-z0-9]/g, '');
+    const cleanInput = normalizeFancy(input).toLowerCase().replace(/[^a-z0-9]/g, '');
 
     for (const item of INDO_PACKAGE_ORDER) {
         const dbNameClean = item.name.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -1098,7 +1280,7 @@ async function handleBdOrderCommand(ctx, rawArgs) {
         const fullText = (rawArgs || '').trim();
         const parts = fullText.split(/\s+/);
         if (parts.length < 2) {
-            return ctx.reply('❌ অর্ডার করার সঠিক নিয়ম: `stp [Player_ID] [Package]`\nএকাধিক অর্ডারের নিয়ম: `stp [Player_ID] [Package] [Quantity]` বা `stp [Player_ID] [Package] * [Quantity]`', { parse_mode: 'Markdown' });
+            return ctx.reply('❌ অর্ডার করার সঠিক নিয়ম: `stp [Player_ID] [Package]`\nএকাধিক অর্ডারের নিয়ম: `stp [Player_ID] [Package] [Quantity]` বা `stp [Player_ID] [Package] * [Quantity]`', { parse_mode: 'Markdown' });
         }
         const playerId = parts[0];
         let rawPackageName = '';
@@ -1123,7 +1305,7 @@ async function handleBdOrderCommand(ctx, rawArgs) {
 
         const userId = ctx.from.id.toString();
 
-        const checkingMsg = await ctx.reply(`🔍 প্লেয়ার আইডি (\`${playerId}\`) চেক করা হচ্ছে...`, { parse_mode: 'Markdown' });
+        const checkingMsg = await ctx.reply(`🔍 প্লেয়ার আইডি (\`${playerId}\`) চেক করা হচ্ছে...`, { parse_mode: 'Markdown' });
         const gameNickname = await checkFreeFireUID(playerId);
         try { await ctx.telegram.deleteMessage(ctx.chat.id, checkingMsg.message_id); } catch(err) {}
 
@@ -1136,7 +1318,7 @@ async function handleBdOrderCommand(ctx, rawArgs) {
 
         const exactPackageName = matchBDPackage(rawPackageName);
         if (!exactPackageName) {
-            return ctx.reply(`❌ **'${rawPackageName}'** নামের কোনো প্যাকেজ খুঁজে পাওয়া যায়নি। \`srate\` চেক করুন।`, { parse_mode: 'Markdown' });
+            return ctx.reply(`❌ **'${rawPackageName}'** নামের কোনো প্যাকেজ খুঁজে পাওয়া যায়নি। \`srate\` চেক করুন।`, { parse_mode: 'Markdown' });
         }
 
         const priceStr = prices[exactPackageName] || DEFAULT_PRICES[exactPackageName];
@@ -1149,7 +1331,7 @@ async function handleBdOrderCommand(ctx, rawArgs) {
         const totalPrice = unitPrice * quantity;
 
         if (user.balance < totalPrice) {
-            return ctx.reply(`❌ আপনার অ্যাকাউন্টে পর্যাপ্ত ব্যালেন্স নেই।\n\n💰 প্রয়োজনীয় ব্যালেন্স: **${totalPrice} BDT**\n💳 আপনার বর্তমান ব্যালেন্স: **${user.balance} BDT**`, { parse_mode: 'Markdown' });
+            return ctx.reply(`❌ আপনার অ্যাকাউন্টে পর্যাপ্ত ব্যালেন্স নেই।\n\n💰 প্রয়োজনীয় ব্যালেন্স: **${totalPrice} BDT**\n💳 আপনার বর্তমান ব্যালেন্স: **${user.balance} BDT**`, { parse_mode: 'Markdown' });
         }
 
         const tempOrderId = 'ORD-' + Math.floor(100000 + Math.random() * 900000);
@@ -1161,18 +1343,9 @@ async function handleBdOrderCommand(ctx, rawArgs) {
                            `💎 Package : **${displayPackageText}**\n` +
                            `💵 Order Price : **${totalPrice} BDT**\n` +
                            `💳 Your Balance: **${user.balance} BDT**\n\n` +
-                           `⚠️ প্লেয়ার নাম ও আইডি ঠিক থাকলে **"Confirm Order"** বাটনে ক্লিক করুন।`;
+                           `⚠️ প্লেয়ার নাম ও আইডি ঠিক থাকলে **"Confirm Order"** বাটনে ক্লিক করুন।`;
 
-        await ctx.reply(confirmMsg, {
-            parse_mode: 'Markdown',
-            ...Markup.inlineKeyboard([
-                [
-                    Markup.button.callback('✅ Confirm Order', `userconfirm_${tempOrderId}_BD`),
-                    Markup.button.callback('❌ Cancel Order', `usercancel_${tempOrderId}`)
-                ]
-            ])
-        });
-
+        // অর্ডার আগে সেভ করা হচ্ছে, যাতে বাটন ক্লিকের আগেই ডেটা তৈরি থাকে
         db.orders[tempOrderId] = {
             userId: userId,
             username: ctx.from.username ? `@${ctx.from.username}` : 'N/A',
@@ -1186,9 +1359,19 @@ async function handleBdOrderCommand(ctx, rawArgs) {
             status: 'Preview'
         };
         saveDatabase(db);
+
+        await ctx.reply(confirmMsg, {
+            parse_mode: 'Markdown',
+            ...Markup.inlineKeyboard([
+                [
+                    Markup.button.callback('✅ Confirm Order', `userconfirm_${tempOrderId}_BD`),
+                    Markup.button.callback('❌ Cancel Order', `usercancel_${tempOrderId}`)
+                ]
+            ])
+        });
     } catch (e) {
         console.error('Order Error:', e);
-        return ctx.reply('❌ অর্ডার করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
+        return ctx.reply('❌ অর্ডার করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
     }
 }
 
@@ -1198,13 +1381,13 @@ async function handleIndoOrderCommand(ctx, rawArgs) {
         const text = (rawArgs || '').trim();
         const parts = text.split(/\s+/);
         if (parts.length < 2) {
-            return ctx.reply('❌ অর্ডার করার সঠিক নিয়ম: `indostp [Player_ID] [Package]`', { parse_mode: 'Markdown' });
+            return ctx.reply('❌ অর্ডার করার সঠিক নিয়ম: `indostp [Player_ID] [Package]`', { parse_mode: 'Markdown' });
         }
         const playerId = parts[0];
         const rawPackageName = parts.slice(1).join(' ');
         const userId = ctx.from.id.toString();
 
-        const checkingMsg = await ctx.reply(`🔍 ইন্দোনেশিয়া প্লেয়ার আইডি (\`${playerId}\`) চেক করা হচ্ছে...`, { parse_mode: 'Markdown' });
+        const checkingMsg = await ctx.reply(`🔍 ইন্দোনেশিয়া প্লেয়ার আইডি (\`${playerId}\`) চেক করা হচ্ছে...`, { parse_mode: 'Markdown' });
         const gameNickname = await checkFreeFireUID(playerId);
         try { await ctx.telegram.deleteMessage(ctx.chat.id, checkingMsg.message_id); } catch(err) {}
 
@@ -1217,7 +1400,7 @@ async function handleIndoOrderCommand(ctx, rawArgs) {
 
         const exactPackageName = matchIndoPackage(rawPackageName);
         if (!exactPackageName) {
-            return ctx.reply(`❌ ইন্দোনেশিয়া লিস্টে **'${rawPackageName}'** প্যাকেজটি পাওয়া যায়নি।`, { parse_mode: 'Markdown' });
+            return ctx.reply(`❌ ইন্দোনেশিয়া লিস্টে **'${rawPackageName}'** প্যাকেজটি পাওয়া যায়নি।`, { parse_mode: 'Markdown' });
         }
 
         const priceStr = prices[exactPackageName] || DEFAULT_PRICES[exactPackageName];
@@ -1228,7 +1411,7 @@ async function handleIndoOrderCommand(ctx, rawArgs) {
         }
 
         if (user.balance < productPrice) {
-            return ctx.reply(`❌ পর্যাপ্ত ব্যালেন্স নেই। প্রয়োজনীয়: **${productPrice} BDT**`, { parse_mode: 'Markdown' });
+            return ctx.reply(`❌ পর্যাপ্ত ব্যালেন্স নেই। প্রয়োজনীয়: **${productPrice} BDT**`, { parse_mode: 'Markdown' });
         }
 
         const tempOrderId = 'INDO-' + Math.floor(100000 + Math.random() * 900000);
@@ -1239,16 +1422,6 @@ async function handleIndoOrderCommand(ctx, rawArgs) {
                            `💵 Order Price : **${productPrice} BDT**\n` +
                            `💳 Your Balance: **${user.balance} BDT**\n\n` +
                            `⚠️ নাম ও আইডি ঠিক থাকলে **"Confirm Order"** বাটনে ক্লিক করুন।`;
-
-        await ctx.reply(confirmMsg, {
-            parse_mode: 'Markdown',
-            ...Markup.inlineKeyboard([
-                [
-                    Markup.button.callback('✅ Confirm Order', `userconfirm_${tempOrderId}_INDO`),
-                    Markup.button.callback('❌ Cancel Order', `usercancel_${tempOrderId}`)
-                ]
-            ])
-        });
 
         db.orders[tempOrderId] = {
             userId: userId,
@@ -1263,9 +1436,19 @@ async function handleIndoOrderCommand(ctx, rawArgs) {
             status: 'Preview'
         };
         saveDatabase(db);
+
+        await ctx.reply(confirmMsg, {
+            parse_mode: 'Markdown',
+            ...Markup.inlineKeyboard([
+                [
+                    Markup.button.callback('✅ Confirm Order', `userconfirm_${tempOrderId}_INDO`),
+                    Markup.button.callback('❌ Cancel Order', `usercancel_${tempOrderId}`)
+                ]
+            ])
+        });
     } catch (e) {
         console.error('Indo Order Error:', e);
-        return ctx.reply('❌ অর্ডার করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
+        return ctx.reply('❌ অর্ডার করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।');
     }
 }
 
@@ -1276,16 +1459,16 @@ bot.action(/^userconfirm_(.+)_(.+)$/, async (ctx) => {
         const orderType = ctx.match[2];
         const db = loadDatabase();
         if (!db.orders || !db.orders[orderId]) {
-            await ctx.answerCbQuery('❌ এই অর্ডারের তথ্য পাওয়া যায়নি। আবার চেষ্টা করুন।');
-            return ctx.editMessageText('❌ **অর্ডার মেয়াদোত্তীর্ণ বা বাতিল হয়ে গেছে।**');
+            await ctx.answerCbQuery('❌ এই অর্ডারের তথ্য পাওয়া যায়নি। আবার চেষ্টা করুন।');
+            return ctx.editMessageText('❌ **অর্ডার মেয়াদোত্তীর্ণ বা বাতিল হয়ে গেছে।**');
         }
         const tempOrder = db.orders[orderId];
         if (tempOrder.status !== 'Preview') {
-            return ctx.answerCbQuery(`⚠️ এই অর্ডারটি ইতিমধ্যে ${tempOrder.status} করা হয়েছে!`);
+            return ctx.answerCbQuery(`⚠️ এই অর্ডারটি ইতিমধ্যে ${tempOrder.status} করা হয়েছে!`);
         }
         const userId = ctx.from.id.toString();
         if (tempOrder.userId !== userId) {
-            return ctx.answerCbQuery('⚠️ এটি আপনার অর্ডার নয়!');
+            return ctx.answerCbQuery('⚠️ এটি আপনার অর্ডার নয়!');
         }
         if (!db.users[userId]) {
             db.users[userId] = { balance: 0, name: ctx.from.first_name || 'গ্রাহক', username: ctx.from.username ? `@${ctx.from.username}` : 'N/A', priceList: '3', joinedAt: Date.now(), purchases: {}, totalSpent: 0 };
@@ -1293,7 +1476,7 @@ bot.action(/^userconfirm_(.+)_(.+)$/, async (ctx) => {
         const user = db.users[userId];
         if (user.balance < tempOrder.price) {
             await ctx.answerCbQuery('❌ আপনার অ্যাকাউন্টে পর্যাপ্ত ব্যালেন্স নেই!');
-            return ctx.editMessageText('❌ **অর্ডার ব্যর্থ হয়েছে!** পর্যাপ্ত ব্যালেন্স নেই।');
+            return ctx.editMessageText('❌ **অর্ডার ব্যর্থ হয়েছে!** পর্যাপ্ত ব্যালেন্স নেই।');
         }
 
         const oldBalance = user.balance;
@@ -1302,6 +1485,9 @@ bot.action(/^userconfirm_(.+)_(.+)$/, async (ctx) => {
         tempOrder.oldBalance = oldBalance;
         tempOrder.newBalance = newBalance;
         tempOrder.status = 'Pending';
+
+        // ব্যালেন্স কাটার সাথে সাথেই সেভ (নেটওয়ার্ক কলের আগে), যাতে কোনো অবস্থাতেই ডেটা হারিয়ে না যায়
+        saveDatabase(db);
 
         const displayPackageName = (tempOrder.quantity && tempOrder.quantity > 1) ? `${tempOrder.packageName} x ${tempOrder.quantity}` : tempOrder.packageName;
 
@@ -1340,7 +1526,7 @@ bot.action(/^userconfirm_(.+)_(.+)$/, async (ctx) => {
                 ]
             ])
         });
-        await ctx.answerCbQuery('অর্ডার সাবমিট হয়েছে!');
+        await ctx.answerCbQuery('অর্ডার সাবমিট হয়েছে!');
     } catch (e) {
         console.error('User Confirm Error:', e);
     }
@@ -1354,8 +1540,8 @@ bot.action(/^usercancel_(.+)$/, async (ctx) => {
             delete db.orders[orderId];
             saveDatabase(db);
         }
-        await ctx.editMessageText('❌ **অর্ডারটি ক্যানসেল করা হয়েছে।** কোনো টাকা কাটা হয়নি।');
-        await ctx.answerCbQuery('অর্ডার ক্যানসেল করা হয়েছে!');
+        await ctx.editMessageText('❌ **অর্ডারটি ক্যানসেল করা হয়েছে।** কোনো টাকা কাটা হয়নি।');
+        await ctx.answerCbQuery('অর্ডার ক্যানসেল করা হয়েছে!');
     } catch (e) {
         console.error('User Cancel Error:', e);
     }
@@ -1371,14 +1557,14 @@ bot.action(/^(complete|cancel)_(.+)$/, async (ctx) => {
     const db = loadDatabase();
 
     if (!db.orders || !db.orders[orderId]) {
-        await ctx.answerCbQuery('❌ এই অর্ডারটি ডেটাবেজে পাওয়া যায়নি বা এটি অনেক পুরোনো।');
-        return ctx.editMessageText('❌ **অর্ডারটি ডেটাবেজে খুঁজে পাওয়া যায়নি।**').catch(()=>{});
+        await ctx.answerCbQuery('❌ এই অর্ডারটি ডেটাবেজে পাওয়া যায়নি বা এটি অনেক পুরোনো।');
+        return ctx.editMessageText('❌ **অর্ডারটি ডেটাবেজে খুঁজে পাওয়া যায়নি।**').catch(()=>{});
     }
 
     const order = db.orders[orderId];
 
     if (order.status === 'Completed' || order.status === 'Cancelled') {
-        await ctx.answerCbQuery(`⚠️ এই অর্ডারটি ইতিমধ্যে ${order.status} করা হয়েছে!`);
+        await ctx.answerCbQuery(`⚠️ এই অর্ডারটি ইতিমধ্যে ${order.status} করা হয়েছে!`);
         return;
     }
 
@@ -1442,7 +1628,7 @@ bot.action(/^(complete|cancel)_(.+)$/, async (ctx) => {
         } catch (err) {
             await bot.telegram.sendMessage(order.userId, customerMsg, { parse_mode: 'Markdown' }).catch(()=>{});
         }
-        await ctx.answerCbQuery('অর্ডার সফলভাবে কমপ্লিট করা হয়েছে!');
+        await ctx.answerCbQuery('অর্ডার সফলভাবে কমপ্লিট করা হয়েছে!');
     }
     else if (action === 'cancel') {
         order.status = 'Cancelled';
@@ -1483,7 +1669,7 @@ bot.action(/^(complete|cancel)_(.+)$/, async (ctx) => {
         } catch (err) {
             await bot.telegram.sendMessage(order.userId, customerCancelMsg, { parse_mode: 'Markdown' }).catch(()=>{});
         }
-        await ctx.answerCbQuery('অর্ডার বাতিল ও টাকা রিফান্ড করা হয়েছে!');
+        await ctx.answerCbQuery('অর্ডার বাতিল ও টাকা রিফান্ড করা হয়েছে!');
     }
 });
 
@@ -1493,13 +1679,13 @@ bot.command('allusersmsg', async (ctx) => {
     try {
         const customBroadcastText = ctx.message.text.replace(/^\/allusersmsg\s*/i, '').trim();
         if (!customBroadcastText) {
-            return ctx.reply('❌ ব্রডকাস্ট করার জন্য মেসেজ দিন।\n\nউদাহরণ: `/allusersmsg পেমেন্ট নম্বর আপডেট করা হয়েছে! snumber চেক করুন।`', { parse_mode: 'Markdown' });
+            return ctx.reply('❌ ব্রডকাস্ট করার জন্য মেসেজ দিন।\n\nউদাহরণ: `/allusersmsg পেমেন্ট নম্বর আপডেট করা হয়েছে! snumber চেক করুন।`', { parse_mode: 'Markdown' });
         }
         const db = loadDatabase();
         const users = db.users || {};
         const userKeys = Object.keys(users);
         if (userKeys.length === 0) {
-            return ctx.reply('⚠️ ব্রডকাস্ট পাঠাতে কোনো কাস্টমার পাওয়া যায়নি।');
+            return ctx.reply('⚠️ ব্রডকাস্ট পাঠাতে কোনো কাস্টমার পাওয়া যায়নি।');
         }
 
         const formattedBroadcastMsg = `┌────────────────────────────────────────┐\n` +
@@ -1521,14 +1707,14 @@ bot.command('allusersmsg', async (ctx) => {
             }
         }
         return ctx.reply(
-            `📢 **ব্রডকাস্ট সম্পন্ন হয়েছে!**\n\n` +
-            `✅ সফলভাবে পাঠানো হয়েছে: \`${successCount}\` জন\n` +
+            `📢 **ব্রডকাস্ট সম্পন্ন হয়েছে!**\n\n` +
+            `✅ সফলভাবে পাঠানো হয়েছে: \`${successCount}\` জন\n` +
             `❌ ব্যর্থ (বট ব্লক করা): \`${failCount}\` জন`,
             { parse_mode: 'Markdown' }
         );
     } catch (e) {
         console.error('Broadcast Error:', e);
-        return ctx.reply('❌ ব্রডকাস্ট পাঠাতে সমস্যা হয়েছে।');
+        return ctx.reply('❌ ব্রডকাস্ট পাঠাতে সমস্যা হয়েছে।');
     }
 });
 
@@ -1571,7 +1757,7 @@ bot.command('mybotuser', async (ctx) => {
         }
     } catch (e) {
         console.error('Mybotuser Error:', e);
-        return ctx.reply('❌ কাস্টমার লিস্ট লোড করতে সমস্যা হয়েছে।');
+        return ctx.reply('❌ কাস্টমার লিস্ট লোড করতে সমস্যা হয়েছে।');
     }
 });
 
@@ -1582,16 +1768,23 @@ bot.command('smsg', async (ctx) => {
         const text = ctx.message.text.replace(/^\/smsg\s*/i, '').trim();
         const parts = text.split(' ');
         if (parts.length < 2) {
-            return ctx.reply('❌ সঠিক নিয়মে লিখুন।\nব্যবহার: `/smsg [User_ID] [আপনার মেসেজ]`', { parse_mode: 'Markdown' });
+            return ctx.reply('❌ সঠিক নিয়মে লিখুন।\nব্যবহার: `/smsg [User_ID] [আপনার মেসেজ]`', { parse_mode: 'Markdown' });
         }
         const targetUserId = parts[0].trim();
         const customMessage = parts.slice(1).join(' ');
         await bot.telegram.sendMessage(targetUserId, `💬 **অ্যাডমিন মেসেজ:**\n\n${customMessage}`, { parse_mode: 'Markdown' });
-        return ctx.reply(`✅ সফলভাবে ইউজার আইডি \`${targetUserId}\`-এর কাছে মেসেজ পাঠানো হয়েছে!`, { parse_mode: 'Markdown' });
+        return ctx.reply(`✅ সফলভাবে ইউজার আইডি \`${targetUserId}\`-এর কাছে মেসেজ পাঠানো হয়েছে!`, { parse_mode: 'Markdown' });
     } catch (e) {
         console.error('Smsg Error:', e);
-        return ctx.reply('❌ মেসেজ পাঠাতে সমস্যা হয়েছে। সঠিক User ID দিন।');
+        return ctx.reply('❌ মেসেজ পাঠাতে সমস্যা হয়েছে। সঠিক User ID দিন।');
     }
+});
+
+// --- /spaid [User_ID] (অ্যাডমিন মেনুতে আছে, তাই স্ল্যাশ কমান্ড হিসেবেও কাজ করবে) ---
+bot.command('spaid', async (ctx) => {
+    if (!ctx.from) return;
+    const arg = ctx.message.text.split(/\s+/)[1];
+    return handleSpaidCommand(ctx, arg && /^\d+$/.test(arg) ? arg : undefined);
 });
 
 // --- পেমেন্ট নম্বর সেটআপ ---
@@ -1604,7 +1797,7 @@ bot.command('setbkash', (ctx) => {
         if (!db.numbers) db.numbers = {};
         db.numbers.bkash = num;
         saveDatabase(db);
-        return ctx.reply(`✅ বিকাশ নম্বর আপডেট হয়েছে: **${num}**`, { parse_mode: 'Markdown' });
+        return ctx.reply(`✅ বিকাশ নম্বর আপডেট হয়েছে: **${num}**`, { parse_mode: 'Markdown' });
     } catch(e) {}
 });
 
@@ -1617,7 +1810,7 @@ bot.command('setnagad', (ctx) => {
         if (!db.numbers) db.numbers = {};
         db.numbers.nagad = num;
         saveDatabase(db);
-        return ctx.reply(`✅ নগদ নম্বর আপডেট হয়েছে: **${num}**`, { parse_mode: 'Markdown' });
+        return ctx.reply(`✅ নগদ নম্বর আপডেট হয়েছে: **${num}**`, { parse_mode: 'Markdown' });
     } catch(e) {}
 });
 
@@ -1630,7 +1823,7 @@ bot.command('setrocket', (ctx) => {
         if (!db.numbers) db.numbers = {};
         db.numbers.rocket = num;
         saveDatabase(db);
-        return ctx.reply(`✅ রকেট নম্বর আপডেট হয়েছে: **${num}**`, { parse_mode: 'Markdown' });
+        return ctx.reply(`✅ রকেট নম্বর আপডেট হয়েছে: **${num}**`, { parse_mode: 'Markdown' });
     } catch(e) {}
 });
 
@@ -1649,7 +1842,7 @@ bot.command('slist1', (ctx) => {
             db.users[targetId].priceList = '1';
         }
         saveDatabase(db);
-        return ctx.reply(`✅ ইউজার আইডি \`${targetId}\`-কে সফলভাবে **List 1** (Special)-এ যুক্ত করা হয়েছে!`, { parse_mode: 'Markdown' });
+        return ctx.reply(`✅ ইউজার আইডি \`${targetId}\`-কে সফলভাবে **List 1** (Special)-এ যুক্ত করা হয়েছে!`, { parse_mode: 'Markdown' });
     } catch(e) { console.error('Slist1 Error:', e); }
 });
 
@@ -1667,7 +1860,7 @@ bot.command('slist2', (ctx) => {
             db.users[targetId].priceList = '2';
         }
         saveDatabase(db);
-        return ctx.reply(`✅ ইউজার আইডি \`${targetId}\`-কে সফলভাবে **List 2** (Wholesaler)-এ যুক্ত করা হয়েছে!`, { parse_mode: 'Markdown' });
+        return ctx.reply(`✅ ইউজার আইডি \`${targetId}\`-কে সফলভাবে **List 2** (Wholesaler)-এ যুক্ত করা হয়েছে!`, { parse_mode: 'Markdown' });
     } catch(e) { console.error('Slist2 Error:', e); }
 });
 
@@ -1685,7 +1878,7 @@ bot.command('slist3', (ctx) => {
             db.users[targetId].priceList = '3';
         }
         saveDatabase(db);
-        return ctx.reply(`✅ ইউজার আইডি \`${targetId}\`-কে সফলভাবে **List 3** (Reseller)-এ যুক্ত করা হয়েছে!`, { parse_mode: 'Markdown' });
+        return ctx.reply(`✅ ইউজার আইডি \`${targetId}\`-কে সফলভাবে **List 3** (Reseller)-এ যুক্ত করা হয়েছে!`, { parse_mode: 'Markdown' });
     } catch(e) { console.error('Slist3 Error:', e); }
 });
 
@@ -1703,9 +1896,9 @@ bot.command('addbot', (ctx) => {
                 db.users[targetId] = { balance: 0, name: 'User', username: 'N/A', priceList: '3', joinedAt: Date.now(), purchases: {}, totalSpent: 0 };
             }
             saveDatabase(db);
-            return ctx.reply(`✅ সফলভাবে ইউজার আইডি \`${targetId}\`-কে বটের এক্সেস দেওয়া হয়েছে!`, { parse_mode: 'Markdown' });
+            return ctx.reply(`✅ সফলভাবে ইউজার আইডি \`${targetId}\`-কে বটের এক্সেস দেওয়া হয়েছে!`, { parse_mode: 'Markdown' });
         } else {
-            return ctx.reply('⚠️ এই ইউজার আইডিটি ইতিমধ্যে অনুমোদিত তালিকায় রয়েছে।');
+            return ctx.reply('⚠️ এই ইউজার আইডিটি ইতিমধ্যে অনুমোদিত তালিকায় রয়েছে।');
         }
     } catch (e) {}
 });
@@ -1731,9 +1924,9 @@ bot.command('removebot', (ctx) => {
         }
         if (removed) {
             saveDatabase(db);
-            return ctx.reply(`🚪 ইউজার আইডি \`${targetId}\`-কে সফলভাবে রিমুভ ও কাস্টমার তালিকা থেকে মুছে ফেলা হয়েছে!`, { parse_mode: 'Markdown' });
+            return ctx.reply(`🚪 ইউজার আইডি \`${targetId}\`-কে সফলভাবে রিমুভ ও কাস্টমার তালিকা থেকে মুছে ফেলা হয়েছে!`, { parse_mode: 'Markdown' });
         } else {
-            return ctx.reply('⚠️ এই ইউজার আইডিটি অনুমোদিত বা কাস্টমার তালিকায় পাওয়া যায়নি।');
+            return ctx.reply('⚠️ এই ইউজার আইডিটি অনুমোদিত বা কাস্টমার তালিকায় পাওয়া যায়নি।');
         }
     } catch (e) {}
 });
@@ -1744,7 +1937,7 @@ bot.command('setprice', (ctx) => {
     try {
         const text = ctx.message.text.replace(/^\/setprice\s*/, '').trim();
         if (!text) {
-            return ctx.reply('❌ সঠিক নিয়মে লিখুন।\nব্যবহার: `/setprice [1/2/3]`\nউদাহরণ: `/setprice 1`', { parse_mode: 'Markdown' });
+            return ctx.reply('❌ সঠিক নিয়মে লিখুন।\nব্যবহার: `/setprice [1/2/3]`\nউদাহরণ: `/setprice 1`', { parse_mode: 'Markdown' });
         }
         const listNum = text.trim();
         if (listNum !== '1' && listNum !== '2' && listNum !== '3') {
@@ -1754,13 +1947,13 @@ bot.command('setprice', (ctx) => {
         adminPriceUpdateSessions[ADMIN_ID] = listNum;
 
         return ctx.reply(
-            `📋 **List ${listNum} সিলেক্ট করা হয়েছে।**\n\n` +
-            `এখন আপনার পুরো রেট লিস্টের টেক্সট এখানে কপি করে পেস্ট করে সেন্ড করুন। বট একদম নিখুঁতভাবে প্যাকেজ চিনিয়ে আপডেট করে নেবে!`,
+            `📋 **List ${listNum} সিলেক্ট করা হয়েছে।**\n\n` +
+            `এখন আপনার পুরো রেট লিস্টের টেক্সট এখানে কপি করে পেস্ট করে সেন্ড করুন। বট একদম নিখুঁতভাবে প্যাকেজ চিনিয়ে আপডেট করে নেবে!`,
             { parse_mode: 'Markdown' }
         );
     } catch (e) {
         console.error('Setprice Session Error:', e);
-        return ctx.reply('❌ সমস্যা হয়েছে। আবার চেষ্টা করুন।');
+        return ctx.reply('❌ সমস্যা হয়েছে। আবার চেষ্টা করুন।');
     }
 });
 
@@ -1771,7 +1964,7 @@ bot.command('setitem', (ctx) => {
         const text = ctx.message.text.replace(/^\/setitem\s*/, '').trim();
         const parts = text.split(' ');
         if (parts.length < 3) {
-            return ctx.reply('❌ সঠিক নিয়মে লিখুন।\nব্যবহার: `/setitem [লিস্ট নম্বর] [প্যাকেজের নাম] [দাম]`\nউদাহরণ: `/setitem 2 Weekly Membership 145৳`', { parse_mode: 'Markdown' });
+            return ctx.reply('❌ সঠিক নিয়মে লিখুন।\nব্যবহার: `/setitem [লিস্ট নম্বর] [প্যাকেজের নাম] [দাম]`\nউদাহরণ: `/setitem 2 Weekly Membership 145৳`', { parse_mode: 'Markdown' });
         }
         const listNum = parts[0].trim();
         if (listNum !== '1' && listNum !== '2' && listNum !== '3') {
@@ -1794,14 +1987,14 @@ bot.command('setitem', (ctx) => {
         db.prices[listNum][matchedKey] = price;
         saveDatabase(db);
 
-        return ctx.reply(`✅ **List ${listNum}** সফলভাবে আপডেট হয়েছে:\n\n🔹 **${matchedKey}** ➡️ ${price}`, { parse_mode: 'Markdown' });
+        return ctx.reply(`✅ **List ${listNum}** সফলভাবে আপডেট হয়েছে:\n\n🔹 **${matchedKey}** ➡️ ${price}`, { parse_mode: 'Markdown' });
     } catch (e) {
         console.error('Setitem Error:', e);
-        return ctx.reply('❌ আইটেম আপডেট করতে সমস্যা হয়েছে।');
+        return ctx.reply('❌ আইটেম আপডেট করতে সমস্যা হয়েছে।');
     }
 });
 
-// --- প্রাইস লিস্ট দেখার ফাংশন ---
+// --- প্রাইস লিস্ট দেখার ফাংশন (অ্যাডমিন) ---
 function sendPriceListToAdmin(ctx, listNum) {
     if (!ctx.from || ctx.from.id.toString() !== ADMIN_ID) return;
     try {
@@ -1809,96 +2002,16 @@ function sendPriceListToAdmin(ctx, listNum) {
         db.prices = ensurePricesStructure(db.prices);
         const prices = db.prices[listNum] || DEFAULT_PRICES;
 
-        let message = "```💳 S𝗜𝗥 T𝗼𝗽𝘂𝗽 L𝗶𝘀𝘁 " + listNum + " P𝗿𝗶𝗰𝗲 L𝗶𝘀𝘁..♡\n";
-        message += "✨─────────────────────────────────────✨\n\n";
-        message += "🇧🇩 B𝗔𝗡𝗚𝗟𝗔𝗗𝗘𝗦𝗛 U𝗜𝗗 T𝗢𝗣𝗨𝗣 L𝗜𝗦𝗧 💎\n";
-        message += "✨─────────────────────────────────────✨\n\n";
+        const footer =
+            "───────────────୨ৎ─────────\n" +
+            `📋 Current View: List ${listNum}\n` +
+            "───────────────୨ৎ─────────\n";
 
-        for(let i = 0; i < 3; i++) {
-            let item = BD_PACKAGE_ORDER[i];
-            let price = prices[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n";
-
-        for(let i = 3; i < 14; i++) {
-            let item = BD_PACKAGE_ORDER[i];
-            let price = prices[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n✦ ──────────────────────✦\n";
-        message += "⚡ Lᴇᴠᴇl Uᴘ Pᴀss\n";
-        message += "✦ ──────────────────────✦\n";
-
-        for(let i = 15; i <= 20; i++) {
-            let item = BD_PACKAGE_ORDER[i];
-            let price = prices[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n✦ ──────────────✦\n";
-        message += "(👍ᵔᴥᵔ)👍 FF Lɪᴋᴇ\n";
-        message += "✦ ──────────────✦\n";
-
-        for(let i = 21; i < BD_PACKAGE_ORDER.length; i++) {
-            let item = BD_PACKAGE_ORDER[i];
-            let price = prices[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n✦ ──────────────────────✦\n";
-        message += "🤖 Gᴜɪʟᴅ Gʟᴏʀʏ Bᴏ𝘁\n";
-        message += "✦ ──────────────────────✦\n";
-        let guildItem = BD_PACKAGE_ORDER[14];
-        let guildPrice = prices[guildItem.name] || 'নিয়মিত আপডেট';
-        message += `${guildItem.display.padEnd(28, ' ')} ➪ ${guildPrice}\n\n`;
-
-        message += "✨─────────────────────────────────────✨\n";
-        message += "🇮🇩 I𝗡𝗗𝗢𝗡𝗘𝗦𝗜𝗔 T𝗢𝗣𝗨𝗣 L𝗜𝗦𝗧 💎\n";
-        message += "✨─────────────────────────────────────✨\n\n";
-
-        for(let i = 0; i < 2; i++) {
-            let item = INDO_PACKAGE_ORDER[i];
-            let price = prices[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n";
-
-        for(let i = 2; i < 9; i++) {
-            let item = INDO_PACKAGE_ORDER[i];
-            let price = prices[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n✦ ──────────────────────✦\n";
-        message += "⚡ Iɴᴅᴏ Lᴇᴠᴇl Uᴘ Pᴀss\n";
-        message += "✦ ──────────────────────✦\n";
-
-        for(let i = 10; i < INDO_PACKAGE_ORDER.length; i++) {
-            let item = INDO_PACKAGE_ORDER[i];
-            let price = prices[item.name] || 'নিয়মিত আপডেট';
-            message += `${item.display.padEnd(28, ' ')} ➪ ${price}\n`;
-        }
-
-        message += "\n✦ ──────────────✦\n";
-        message += "🎟️ Bᴏᴏʏᴀʜ Pᴀss\n";
-        message += "✦ ──────────────✦\n";
-        let booyahItem = INDO_PACKAGE_ORDER[9];
-        let booyahPrice = prices[booyahItem.name] || 'নিয়মিত আপডেট';
-        message += `${booyahItem.display.padEnd(28, ' ')} ➪ ${booyahPrice}\n\n`;
-
-        message += "───────────────୨ৎ─────────\n";
-        message += `📋 Current View: List ${listNum}\n`;
-        message += "───────────────୨ৎ─────────\n";
-        message += "M𝗮𝗻𝗮𝗴𝗲𝗱 𝗯𝘆 : S𝗜𝗥 T𝗼𝗽𝘂𝗽™```";
-
+        const message = buildPriceListMessage(prices, listNum, footer);
         return ctx.reply(message, { parse_mode: 'Markdown' }).catch(() => {});
     } catch (e) {
         console.error('Getlist Error:', e);
-        return ctx.reply('❌ লিস্ট দেখতে সমস্যা হয়েছে।');
+        return ctx.reply('❌ লিস্ট দেখতে সমস্যা হয়েছে।');
     }
 }
 
@@ -1954,11 +2067,11 @@ bot.command('addbalance', (ctx) => {
                                 `❤️ Thank you for using SIR TOPUP™!`;
 
             bot.telegram.sendMessage(targetId, customerMsg).catch(()=>{});
-            return ctx.reply(`✅ সফলভাবে ইউজার **${targetId}**-এর অ্যাকাউন্টে **${amount} BDT** যোগ করা হয়েছে।`, { parse_mode: 'Markdown' });
+            return ctx.reply(`✅ সফলভাবে ইউজার **${targetId}**-এর অ্যাকাউন্টে **${amount} BDT** যোগ করা হয়েছে।`, { parse_mode: 'Markdown' });
         } else {
             const positiveAmount = Math.abs(amount);
             bot.telegram.sendMessage(targetId, `⚠️ **Balance Deducted!**\nAmount: -${positiveAmount} BDT\nCurrent Balance: ${newBalance} BDT`).catch(()=>{});
-            return ctx.reply(`🔻 ইউজার **${targetId}**-এর অ্যাকাউন্ট থেকে **${positiveAmount} BDT** বিয়োগ করা হয়েছে।`, { parse_mode: 'Markdown' });
+            return ctx.reply(`🔻 ইউজার **${targetId}**-এর অ্যাকাউন্ট থেকে **${positiveAmount} BDT** বিয়োগ করা হয়েছে।`, { parse_mode: 'Markdown' });
         }
     } catch(e) {}
 });
@@ -1978,7 +2091,7 @@ bot.command('pinmenu', async (ctx) => {
                          `💰 **2. BALANCE & HISTORY**\n` +
                          `----------------------------------------\n` +
                          `• \`/addbalance [User_ID] [টাকা]\`\n` +
-                         `  (ইউজারের ব্যালেন্স যোগ বা বিয়োগ করতে)\n\n` +
+                         `  (ইউজারের ব্যালেন্স যোগ বা বিয়োগ করতে)\n\n` +
                          `• \`/checkbalance [User_ID]\`\n` +
                          `  (ইউজারের বর্তমান ব্যালেন্স চেক করতে)\n\n` +
                          `• \`/spaid [User_ID]\`\n` +
@@ -2011,14 +2124,14 @@ bot.command('pinmenu', async (ctx) => {
 
         const msg = await ctx.reply(menuText, { parse_mode: 'Markdown' });
         await ctx.pinChatMessage(msg.message_id);
-        await ctx.reply('✅ অ্যাডমিন ড্যাশবোর্ড ও কমান্ড লিস্টটি সফলভাবে পিন করা হয়েছে!', { parse_mode: 'Markdown' });
+        await ctx.reply('✅ অ্যাডমিন ড্যাশবোর্ড ও কমান্ড লিস্টটি সফলভাবে পিন করা হয়েছে!', { parse_mode: 'Markdown' });
     } catch (e) {
         console.error('Pinmenu Error:', e);
-        return ctx.reply('❌ চ্যাটে পিন করতে সমস্যা হয়েছে।');
+        return ctx.reply('❌ চ্যাটে পিন করতে সমস্যা হয়েছে।');
     }
 });
 
-// --- সকল কমান্ড, ক্যালকুলেটর ও UID চেকার (বড়-ছোট সব হাতের অক্ষরে নির্ভুল রাউটিং) ---
+// --- সকল কমান্ড, ক্যালকুলেটর ও UID চেকার (বড়-ছোট সব হাতের অক্ষরে নির্ভুল রাউটিং) ---
 bot.on('text', async (ctx) => {
     try {
         if (!ctx.message || typeof ctx.message.text !== 'string') return;
@@ -2029,6 +2142,7 @@ bot.on('text', async (ctx) => {
         }
 
         // ১. শুধু stp / Stp / STP লিখলে কমান্ড লিস্ট
+        // ✅ FIX: আগে এখানে `*` চিহ্নটি Markdown-এ বেজোড় হয়ে যেত, ফলে Telegram মেসেজ রিজেক্ট করত। এখন সব চিহ্ন ব্যাকটিকের ভিতরে।
         if (/^stp$/i.test(text)) {
             return await ctx.reply(
                 `📜 **বটের সকল কমান্ড ও নির্দেশিকা:**\n\n` +
@@ -2040,7 +2154,7 @@ bot.on('text', async (ctx) => {
                 `• \`indostp [Player_ID] [প্যাকেজ]\` - Indo অর্ডার\n` +
                 `• \`sverify [TrxID]\` - পেমেন্ট ভেরিফাই করুন\n` +
                 `• শুধু \`UID\` পাঠালে - গেম নাম চেক হবে\n` +
-                `• হিসাব পাঠালে (+, -, *, ×, ÷, /) - ক্যালকুলেট করবে`,
+                `• হিসাব পাঠালে (\`+ - * × ÷ /\`) - ক্যালকুলেট করবে`,
                 { parse_mode: 'Markdown' }
             );
         }
@@ -2084,7 +2198,7 @@ bot.on('text', async (ctx) => {
             return await handleBdOrderCommand(ctx, bdOrderMatch[1]);
         }
 
-        // ৯. ক্যালকুলেটর চেক (+, -, *, ×, ÷, / এবং যোগ, বিয়োগ, গুণ, ভাগ)
+        // ৯. ক্যালকুলেটর চেক (+, -, *, ×, ÷, / এবং যোগ, বিয়োগ, গুণ, ভাগ)
         const calcResult = evaluateCalculatorExpression(text);
         if (calcResult) {
             const calcReply = `🧮 𝑺𝑰𝑹𝑻𝑶𝑷𝑼𝑷 𝑪𝑨𝑳𝑪𝑼𝑳𝑨𝑻𝑶𝑹 🧮\n` +
@@ -2116,6 +2230,11 @@ bot.on('text', async (ctx) => {
     } catch (err) {
         console.error('Text Handler Error:', err);
     }
+});
+
+// কোনো হ্যান্ডলারে অপ্রত্যাশিত এরর হলেও যেন পোলিং বন্ধ না হয়
+bot.catch((err, ctx) => {
+    console.error(`Bot Handler Error (update ${ctx && ctx.update ? ctx.update.update_id : 'n/a'}):`, err);
 });
 
 // --- ২৪/৭ Long Polling Auto-Reconnect ও Watchdog ফাংশন (লুপ-মুক্ত ও স্থিতিশীল) ---
@@ -2156,127 +2275,4 @@ async function startBotPolling(isInitialStart = false) {
     if (isLaunchingBot || isBotPollingRunning) return;
     isLaunchingBot = true;
     isStoppingIntentional = false;
-    const currentGen = ++pollingGeneration;
-
-    try {
-        await bot.telegram.deleteWebhook({ drop_pending_updates: false });
-        if (currentGen !== pollingGeneration) {
-            isLaunchingBot = false;
-            return;
-        }
-
-        let settled = false;
-
-        const launchPromise = bot.launch({
-            dropPendingUpdates: false,
-            polling: {
-                timeout: 30,
-                limit: 100
-            }
-        });
-
-        setTimeout(() => {
-            if (!settled && currentGen === pollingGeneration) {
-                settled = true;
-                isBotPollingRunning = true;
-                isLaunchingBot = false;
-                lastHealthCheckOk = Date.now();
-                console.log(
-                    isInitialStart
-                        ? '🚀 Bot successfully started using Long Polling (24/7 Permanent Stable Mode)!'
-                        : '🔄 Bot Long Polling connected and stable!'
-                );
-            }
-        }, 2500);
-
-        launchPromise
-            .then(() => {
-                if (currentGen !== pollingGeneration) return;
-                isBotPollingRunning = false;
-                isLaunchingBot = false;
-                if (!isStoppingIntentional) {
-                    console.warn('⚠️ Long polling stopped unexpectedly. Reconnecting...');
-                    scheduleBotReconnect(3000, false);
-                }
-            })
-            .catch((err) => {
-                if (currentGen !== pollingGeneration) return;
-                isBotPollingRunning = false;
-                isLaunchingBot = false;
-                if (isStoppingIntentional) return;
-
-                const errMsg = err && err.message ? err.message : String(err);
-                const isConflict = err && (err.code === 409 || (err.response && err.response.error_code === 409) || errMsg.includes('409'));
-                if (!isConflict) {
-                    console.error('❌ Long polling error:', errMsg);
-                }
-                scheduleBotReconnect(4000, false);
-            });
-    } catch (err) {
-        if (currentGen !== pollingGeneration) return;
-        isBotPollingRunning = false;
-        isLaunchingBot = false;
-        console.error('Bot Launch Error:', err && err.message ? err.message : err);
-        scheduleBotReconnect(4000, false);
-    }
-}
-
-// --- HTTP সার্ভার শুধুমাত্র /ping এবং রেন্ডার সচল রাখার জন্য ---
-const server = http.createServer((req, res) => {
-    try {
-        if (req.url === '/' || req.url === '/ping') {
-            res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Connection': 'keep-alive' });
-            return res.end('OK');
-        } else {
-            res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-            return res.end('Bot is running live via Long Polling (24/7 Stable Mode)!');
-        }
-    } catch (err) {
-        console.error('Server Request Error:', err);
-        try {
-            res.writeHead(500, { 'Content-Type': 'text/plain' });
-            res.end('Internal Server Error');
-        } catch (e) {}
-    }
-});
-
-server.listen(PORT, async () => {
-    console.log(`HTTP Server listening on port ${PORT}`);
-
-    try {
-        await bot.telegram.deleteWebhook({ drop_pending_updates: false });
-    } catch (err) {
-        console.error('Initial deleteWebhook warning:', err && err.message ? err.message : err);
-    }
-
-    await startBotPolling(true);
-
-    // সেলফ-পিং লজিক ও পোলিং হেলথ Watchdog
-    setInterval(() => {
-        https.get(`${RENDER_URL}/ping`, (res) => {
-            res.on('data', () => {});
-        }).on('error', () => {});
-
-        bot.telegram.getMe()
-            .then(() => {
-                lastHealthCheckOk = Date.now();
-                if (!isBotPollingRunning && !isLaunchingBot && !reconnectTimer) {
-                    scheduleBotReconnect(2500, false);
-                }
-            })
-            .catch(() => {
-                if (!isBotPollingRunning && !isLaunchingBot && !reconnectTimer) {
-                    scheduleBotReconnect(3500, false);
-                }
-            });
-    }, 45 * 1000);
-});
-
-process.once('SIGINT', () => {
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    stopBotSafely();
-});
-process.once('SIGTERM', () => {
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    stopBotSafely();
-});
+   
