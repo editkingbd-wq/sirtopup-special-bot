@@ -2275,4 +2275,138 @@ async function startBotPolling(isInitialStart = false) {
     if (isLaunchingBot || isBotPollingRunning) return;
     isLaunchingBot = true;
     isStoppingIntentional = false;
-   
+const currentGen = ++pollingGeneration;
+
+    try {
+        await bot.telegram.deleteWebhook({ drop_pending_updates: false });
+        if (currentGen !== pollingGeneration) {
+            isLaunchingBot = false;
+            return;
+        }
+
+        let settled = false;
+
+        const launchPromise = bot.launch({
+            dropPendingUpdates: false,
+            polling: {
+                timeout: 30,
+                limit: 100
+            }
+        });
+
+        setTimeout(() => {
+            if (!settled && currentGen === pollingGeneration) {
+                settled = true;
+                isBotPollingRunning = true;
+                isLaunchingBot = false;
+                lastHealthCheckOk = Date.now();
+                console.log(
+                    isInitialStart
+                        ? '🚀 Bot successfully started using Long Polling (24/7 Permanent Stable Mode)!'
+                        : '🔄 Bot Long Polling connected and stable!'
+                );
+            }
+        }, 2500);
+
+        launchPromise
+            .then(() => {
+                if (currentGen !== pollingGeneration) return;
+                isBotPollingRunning = false;
+                isLaunchingBot = false;
+                if (!isStoppingIntentional) {
+                    console.warn('⚠️ Long polling stopped unexpectedly. Reconnecting...');
+                    scheduleBotReconnect(3000, false);
+                }
+            })
+            .catch((err) => {
+                if (currentGen !== pollingGeneration) return;
+                isBotPollingRunning = false;
+                isLaunchingBot = false;
+                if (isStoppingIntentional) return;
+
+                const errMsg = err && err.message ? err.message : String(err);
+                const isConflict = err && (err.code === 409 || (err.response && err.response.error_code === 409) || errMsg.includes('409'));
+                if (!isConflict) {
+                    console.error('❌ Long polling error:', errMsg);
+                } else {
+                    console.warn('⚠️ 409 Conflict: একই BOT_TOKEN দিয়ে আরেকটি ইনস্ট্যান্স চলছে কি না চেক করুন।');
+                }
+                scheduleBotReconnect(4000, false);
+            });
+    } catch (err) {
+        if (currentGen !== pollingGeneration) return;
+        isBotPollingRunning = false;
+        isLaunchingBot = false;
+        console.error('Bot Launch Error:', err && err.message ? err.message : err);
+        scheduleBotReconnect(4000, false);
+    }
+}
+
+// --- HTTP সার্ভার শুধুমাত্র /ping এবং রেন্ডার সচল রাখার জন্য ---
+const server = http.createServer((req, res) => {
+    try {
+        if (req.url === '/' || req.url === '/ping') {
+            res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Connection': 'keep-alive' });
+            return res.end('OK');
+        } else {
+            res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+            return res.end('Bot is running live via Long Polling (24/7 Stable Mode)!');
+        }
+    } catch (err) {
+        console.error('Server Request Error:', err);
+        try {
+            res.writeHead(500, { 'Content-Type': 'text/plain' });
+            res.end('Internal Server Error');
+        } catch (e) {}
+    }
+});
+
+server.listen(PORT, async () => {
+    console.log(`HTTP Server listening on port ${PORT}`);
+
+    try {
+        await bot.telegram.deleteWebhook({ drop_pending_updates: false });
+    } catch (err) {
+        console.error('Initial deleteWebhook warning:', err && err.message ? err.message : err);
+    }
+
+    // ✅ বট মেসেজ নেওয়া শুরুর আগেই Firebase থেকে আসল ডেটা (প্রাইস, ব্যালেন্স) লোড করে নেওয়া হচ্ছে
+    await initialFirebaseLoad();
+
+    await startBotPolling(true);
+
+    // পিরিয়ডিক Firebase সিঙ্ক (প্রতি ৫ মিনিট) + লোড ব্যর্থ থাকলে প্রতি ৩০ সেকেন্ডে রিট্রাই
+    setInterval(() => { syncDataFromFirebase(); }, 5 * 60 * 1000);
+    setInterval(() => {
+        if (!canPushToFirebase) syncDataFromFirebase();
+    }, 30 * 1000);
+
+    // সেলফ-পিং লজিক ও পোলিং হেলথ Watchdog
+    setInterval(() => {
+        https.get(`${RENDER_URL}/ping`, (res) => {
+            res.on('data', () => {});
+        }).on('error', () => {});
+
+        bot.telegram.getMe()
+            .then(() => {
+                lastHealthCheckOk = Date.now();
+                if (!isBotPollingRunning && !isLaunchingBot && !reconnectTimer) {
+                    scheduleBotReconnect(2500, false);
+                }
+            })
+            .catch(() => {
+                if (!isBotPollingRunning && !isLaunchingBot && !reconnectTimer) {
+                    scheduleBotReconnect(3500, false);
+                }
+            });
+    }, 45 * 1000);
+});
+
+process.once('SIGINT', () => {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    stopBotSafely();
+});
+process.once('SIGTERM', () => {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    stopBotSafely();
+});
