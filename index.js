@@ -2021,7 +2021,8 @@ bot.command('pinmenu', async (ctx) => {
 // --- সকল কমান্ড, ক্যালকুলেটর ও UID চেকার (বড়-ছোট সব হাতের অক্ষরে নির্ভুল রাউটিং) ---
 bot.on('text', async (ctx) => {
     try {
-        const rawText = ctx.message && ctx.message.text ? ctx.message.text : '';
+        if (!ctx.message || typeof ctx.message.text !== 'string') return;
+        const rawText = ctx.message.text;
         const text = rawText.trim();
         if (!text || text.startsWith('/')) {
             return;
@@ -2029,7 +2030,7 @@ bot.on('text', async (ctx) => {
 
         // ১. শুধু stp / Stp / STP লিখলে কমান্ড লিস্ট
         if (/^stp$/i.test(text)) {
-            return ctx.reply(
+            return await ctx.reply(
                 `📜 **বটের সকল কমান্ড ও নির্দেশিকা:**\n\n` +
                 `• \`srate\` - প্যাকেজ ও দামের তালিকা দেখুন\n` +
                 `• \`snumber\` - পেমেন্ট নম্বর দেখুন\n` +
@@ -2041,46 +2042,46 @@ bot.on('text', async (ctx) => {
                 `• শুধু \`UID\` পাঠালে - গেম নাম চেক হবে\n` +
                 `• হিসাব পাঠালে (+, -, *, ×, ÷, /) - ক্যালকুলেট করবে`,
                 { parse_mode: 'Markdown' }
-            ).catch(()=>{});
+            );
         }
 
         // ২. srate (যেকোনো কেসে)
         if (/^srate$/i.test(text)) {
-            return handleSrateCommand(ctx);
+            return await handleSrateCommand(ctx);
         }
 
         // ৩. snumber (যেকোনো কেসে)
         if (/^snumber$/i.test(text)) {
-            return handleSnumberCommand(ctx);
+            return await handleSnumberCommand(ctx);
         }
 
         // ৪. sbalance (যেকোনো কেসে)
         if (/^sbalance$/i.test(text)) {
-            return handleSbalanceCommand(ctx);
+            return await handleSbalanceCommand(ctx);
         }
 
         // ৫. spaid [User_ID] (যেকোনো কেসে)
         const spaidMatch = text.match(/^spaid(?:\s+(\d+))?$/i);
         if (spaidMatch) {
-            return handleSpaidCommand(ctx, spaidMatch[1]);
+            return await handleSpaidCommand(ctx, spaidMatch[1]);
         }
 
         // ৬. sverify [TrxID] (যেকোনো কেসে)
         const sverifyMatch = text.match(/^sverify(?:\s+(.*))?$/i);
         if (sverifyMatch) {
-            return handleSverifyCommand(ctx, sverifyMatch[1]);
+            return await handleSverifyCommand(ctx, sverifyMatch[1]);
         }
 
         // ৭. indostp [Player_ID] [Package] (যেকোনো কেসে)
         const indoMatch = text.match(/^indostp\s+(.+)/i);
         if (indoMatch) {
-            return handleIndoOrderCommand(ctx, indoMatch[1]);
+            return await handleIndoOrderCommand(ctx, indoMatch[1]);
         }
 
         // ৮. stp [Player_ID] [Package] (যেকোনো কেসে)
         const bdOrderMatch = text.match(/^stp\s+(.+)/i);
         if (bdOrderMatch) {
-            return handleBdOrderCommand(ctx, bdOrderMatch[1]);
+            return await handleBdOrderCommand(ctx, bdOrderMatch[1]);
         }
 
         // ৯. ক্যালকুলেটর চেক (+, -, *, ×, ÷, / এবং যোগ, বিয়োগ, গুণ, ভাগ)
@@ -2093,7 +2094,7 @@ bot.on('text', async (ctx) => {
                               `✨────────────────────────✨\n` +
                               `M𝗮𝗻𝗮𝗴𝗲𝗱 𝗯𝘆 : S𝗜𝗥 T𝗼𝗽𝘂𝗽™`;
 
-            return ctx.reply(calcReply, { reply_to_message_id: ctx.message.message_id }).catch(() => {});
+            return await ctx.reply(calcReply, { reply_to_message_id: ctx.message.message_id });
         }
 
         // ১০. শুধু UID চেক
@@ -2107,10 +2108,10 @@ bot.on('text', async (ctx) => {
                              "✨────────────────────────✨\n" +
                              "M𝗮𝗻𝗮𝗴𝗲𝗱 𝗯𝘆 : S𝗜𝗥 T𝗼𝗽𝘂𝗽™```";
 
-            return ctx.reply(uidReply, {
+            return await ctx.reply(uidReply, {
                 parse_mode: 'Markdown',
                 reply_to_message_id: ctx.message.message_id
-            }).catch(() => {});
+            });
         }
     } catch (err) {
         console.error('Text Handler Error:', err);
@@ -2132,12 +2133,12 @@ function stopBotSafely() {
     }, 500);
 }
 
-function scheduleBotReconnect(delayMs = 3000, forceFreshStop = true) {
+function scheduleBotReconnect(delayMs = 3000, forceFreshStop = false) {
     if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
     }
-    if (isLaunchingBot) return;
+    if (isLaunchingBot || isBotPollingRunning) return;
 
     const safeDelay = Math.max(2000, Math.min(delayMs, 10000));
     reconnectTimer = setTimeout(async () => {
