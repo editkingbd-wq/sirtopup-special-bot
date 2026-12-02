@@ -46,6 +46,21 @@ function stripMarkdown(text) {
     return String(text === undefined || text === null ? '' : text).replace(/[*_`]/g, '');
 }
 
+// --- টেলিগ্রাম API কলে ৬০ সেকেন্ডের টাইমআউট (কোনো কল ঝুলে গিয়ে পুরো বট আটকে যাওয়া রোধ করতে) ---
+function applyApiTimeout(tg, timeoutMs = 60000) {
+    if (!tg || typeof tg.callApi !== 'function' || tg.__apiTimeoutApplied) return;
+    tg.__apiTimeoutApplied = true;
+    const orig = tg.callApi.bind(tg);
+    tg.callApi = (method, ...args) => {
+        if (method === 'getUpdates') return orig(method, ...args);
+        let timer;
+        const timeoutPromise = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Telegram API timeout (${method})`)), timeoutMs);
+        });
+        return Promise.race([orig(method, ...args), timeoutPromise]).finally(() => clearTimeout(timer));
+    };
+}
+
 // bot.telegram-এর সরাসরি কলগুলোর জন্য ফলব্যাক র‍্যাপার
 (function patchTelegramFallbacks() {
     const tg = bot.telegram;
@@ -772,6 +787,9 @@ bot.use(async (ctx, next) => {
         // 🛡️ Markdown এরর হলে যাতে বট চুপ না থাকে — ctx.reply ও ctx.editMessageText-এ অটো ফলব্যাক
         if (ctx && typeof ctx.reply === 'function' && !ctx.__safeWrapped) {
             ctx.__safeWrapped = true;
+
+            // টেলিগ্রামের কোনো কল ঝুলে গেলে ৬০ সেকেন্ড পর কেটে দেওয়া হবে
+            applyApiTimeout(ctx.telegram);
 
             const origReply = ctx.reply.bind(ctx);
             ctx.reply = async (text, extra) => {
@@ -2238,6 +2256,68 @@ bot.catch((err, ctx) => {
 });
 
 // --- ২৪/৭ Long Polling Auto-Reconnect ও Watchdog ফাংশন (লুপ-মুক্ত ও স্থিতিশীল) ---
+
+// 💓 পোলিং হার্টবিট ট্র্যাকার (টেলিগ্রাম থেকে মেসেজ আনার লুপ আসলেই চলছে কি না বোঝার জন্য)
+let pollInFlightSince = 0;     // getUpdates চলমান থাকলে তার শুরুর সময়
+let lastPollFinishedAt = 0;    // সর্বশেষ getUpdates শেষ হওয়ার সময়
+let pollingStartedAt = 0;      // সর্বশেষ সফল পোলিং স্টার্টের সময়
+let lastSoftRestartAt = 0;
+let isHardRestartScheduled = false;
+let lastConflictAlertAt = 0;
+let launchFailureCount = 0;
+
+// প্রতিবার নতুন কানেকশন (পুরনো মরা কানেকশনে আটকে থাকা রোধ করতে)
+try {
+    bot.telegram.options.agent = new https.Agent({ keepAlive: false });
+} catch (e) {
+    console.warn('Agent setup skipped:', e && e.message ? e.message : e);
+}
+
+// bot.telegram-এর সব কলে (getUpdates বাদে) ৬০ সেকেন্ড টাইমআউট
+applyApiTimeout(bot.telegram);
+
+// getUpdates কল ট্র্যাক করার র‍্যাপার
+(function patchPollingHeartbeat() {
+    const tg = bot.telegram;
+    if (typeof tg.callApi !== 'function') return;
+    const origCallApi = tg.callApi.bind(tg);
+    tg.callApi = async (method, ...args) => {
+        const isPoll = method === 'getUpdates';
+        if (isPoll) pollInFlightSince = Date.now();
+        try {
+            return await origCallApi(method, ...args);
+        } catch (e) {
+            if (isPoll && e && e.name !== 'AbortError') {
+                console.warn('⚠️ getUpdates error:', e.message || e);
+            }
+            throw e;
+        } finally {
+            if (isPoll) {
+                pollInFlightSince = 0;
+                lastPollFinishedAt = Date.now();
+            }
+        }
+    };
+})();
+
+function hardRestartProcess(reason) {
+    if (isHardRestartScheduled) return;
+    isHardRestartScheduled = true;
+    console.error(`💥 ${reason} — প্রসেস রিস্টার্ট করা হচ্ছে (Render নিজে আবার চালু করবে)...`);
+    try {
+        if (canPushToFirebase) pushDatabaseToFirebase(cachedDb, 1, 2);
+    } catch (e) {}
+    setTimeout(() => process.exit(1), 4000);
+}
+
+function noteLaunchFailure(isConflict) {
+    if (isConflict) return;
+    launchFailureCount++;
+    if (launchFailureCount >= 6) {
+        hardRestartProcess('পোলিং বারবার চালু হচ্ছে না');
+    }
+}
+
 function stopBotSafely() {
     isStoppingIntentional = true;
     isBotPollingRunning = false;
@@ -2271,11 +2351,59 @@ function scheduleBotReconnect(delayMs = 3000, forceFreshStop = false) {
     }, safeDelay);
 }
 
+// পোলিং আটকে গেলে নরম রিস্টার্ট
+function softRestartPolling(reason) {
+    console.error(`🚨 পোলিং আটকে গেছে (${reason}) — অটো রিস্টার্ট করা হচ্ছে...`);
+    lastSoftRestartAt = Date.now();
+    pollingGeneration++;
+    isBotPollingRunning = false;
+    isLaunchingBot = false;
+    pollInFlightSince = 0;
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+    isStoppingIntentional = true;
+    try {
+        bot.stop('WATCHDOG_RESTART');
+    } catch (e) {}
+    setTimeout(() => {
+        isStoppingIntentional = false;
+        startBotPolling(false);
+    }, 1500);
+}
+
+// 💓 পোলিং হার্টবিট চেক — বট "চালু" দেখালেও আসলে মেসেজ আনছে কি না যাচাই করে
+function checkPollingHeartbeat() {
+    if (!isBotPollingRunning || isLaunchingBot || reconnectTimer || isHardRestartScheduled) return;
+    const now = Date.now();
+    if (now - pollingStartedAt < 120000) return;
+
+    let stuckReason = null;
+    if (pollInFlightSince > 0) {
+        if (now - pollInFlightSince > 120000) {
+            stuckReason = `getUpdates ${Math.round((now - pollInFlightSince) / 1000)} সেকেন্ড ধরে সাড়া দিচ্ছে না`;
+        }
+    } else {
+        const lastActivity = Math.max(pollingStartedAt, lastPollFinishedAt);
+        if (now - lastActivity > 180000) {
+            stuckReason = `${Math.round((now - lastActivity) / 1000)} সেকেন্ড ধরে কোনো পোলিং রিকোয়েস্ট হয়নি`;
+        }
+    }
+    if (!stuckReason) return;
+
+    // ১০ মিনিটের মধ্যে আবার আটকালে সরাসরি প্রসেস রিস্টার্ট
+    if (lastSoftRestartAt && now - lastSoftRestartAt < 10 * 60 * 1000) {
+        return hardRestartProcess(stuckReason);
+    }
+    softRestartPolling(stuckReason);
+}
+
 async function startBotPolling(isInitialStart = false) {
     if (isLaunchingBot || isBotPollingRunning) return;
     isLaunchingBot = true;
     isStoppingIntentional = false;
-const currentGen = ++pollingGeneration;
+    const currentGen = ++pollingGeneration;
 
     try {
         await bot.telegram.deleteWebhook({ drop_pending_updates: false });
@@ -2294,11 +2422,14 @@ const currentGen = ++pollingGeneration;
             }
         });
 
+        // ২.৫ সেকেন্ডের মধ্যে লঞ্চ ব্যর্থ না হলেই কেবল "চালু" ধরা হবে
         setTimeout(() => {
             if (!settled && currentGen === pollingGeneration) {
                 settled = true;
                 isBotPollingRunning = true;
                 isLaunchingBot = false;
+                pollingStartedAt = Date.now();
+                launchFailureCount = 0;
                 lastHealthCheckOk = Date.now();
                 console.log(
                     isInitialStart
@@ -2310,6 +2441,7 @@ const currentGen = ++pollingGeneration;
 
         launchPromise
             .then(() => {
+                settled = true;
                 if (currentGen !== pollingGeneration) return;
                 isBotPollingRunning = false;
                 isLaunchingBot = false;
@@ -2319,6 +2451,7 @@ const currentGen = ++pollingGeneration;
                 }
             })
             .catch((err) => {
+                settled = true;
                 if (currentGen !== pollingGeneration) return;
                 isBotPollingRunning = false;
                 isLaunchingBot = false;
@@ -2330,7 +2463,16 @@ const currentGen = ++pollingGeneration;
                     console.error('❌ Long polling error:', errMsg);
                 } else {
                     console.warn('⚠️ 409 Conflict: একই BOT_TOKEN দিয়ে আরেকটি ইনস্ট্যান্স চলছে কি না চেক করুন।');
+                    const nowTs = Date.now();
+                    if (nowTs - lastConflictAlertAt > 60 * 60 * 1000) {
+                        lastConflictAlertAt = nowTs;
+                        bot.telegram.sendMessage(
+                            ADMIN_ID,
+                            '⚠️ সতর্কতা: একই BOT_TOKEN দিয়ে আরেকটি জায়গায় (পুরনো Render সার্ভিস / কম্পিউটার / অন্য হোস্টিং) বট চালু আছে। শুধু একটি জায়গায় চালু রাখুন, নইলে বট মাঝে মাঝে রেসপন্স করবে না।'
+                        ).catch(() => {});
+                    }
                 }
+                noteLaunchFailure(isConflict);
                 scheduleBotReconnect(4000, false);
             });
     } catch (err) {
@@ -2338,6 +2480,7 @@ const currentGen = ++pollingGeneration;
         isBotPollingRunning = false;
         isLaunchingBot = false;
         console.error('Bot Launch Error:', err && err.message ? err.message : err);
+        noteLaunchFailure(false);
         scheduleBotReconnect(4000, false);
     }
 }
@@ -2400,6 +2543,20 @@ server.listen(PORT, async () => {
                 }
             });
     }, 45 * 1000);
+
+    // 💓 পোলিং হার্টবিট চেক (প্রতি ২০ সেকেন্ডে)
+    setInterval(checkPollingHeartbeat, 20 * 1000);
+
+    // 📋 প্রতি ৫ মিনিটে লগে স্ট্যাটাস (সমস্যা ধরতে সুবিধা)
+    setInterval(() => {
+        const now = Date.now();
+        console.log(
+            `💓 STATUS polling=${isBotPollingRunning} ` +
+            `inFlight=${pollInFlightSince ? Math.round((now - pollInFlightSince) / 1000) + 's' : 'no'} ` +
+            `lastPollEnd=${lastPollFinishedAt ? Math.round((now - lastPollFinishedAt) / 1000) + 's ago' : 'never'} ` +
+            `firebaseReady=${canPushToFirebase}`
+        );
+    }, 5 * 60 * 1000);
 });
 
 process.once('SIGINT', () => {
